@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+pydantic>=2
+python-dotenv
+python-multipart
+httpx
+pypdf
+reportlab
+Pillow
+langgraph
