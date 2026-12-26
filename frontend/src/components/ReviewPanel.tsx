@@ -14,6 +14,7 @@ import {
   Square,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
 import {
   API_BASE_URL,
@@ -533,7 +534,21 @@ export function ReviewPanel({
       <div className="border-t border-white/[0.06] bg-[#0E0E10]/90 backdrop-blur-xl px-7 pt-3.5 pb-5 space-y-3">
         {/* Quiet Reply / Transcript Echo */}
         {(voiceError || agentReply || transcript) && (
-          <div className="space-y-1 text-[11.5px] leading-relaxed">
+          <div className="relative space-y-1 pr-6 text-[11.5px] leading-relaxed">
+            <button
+              type="button"
+              onClick={() => {
+                setVoiceError(null);
+                setTranscript(null);
+                setAgentReply(null);
+                setDetectedLang(null);
+              }}
+              className="absolute -top-0.5 right-0 rounded-full p-1 text-[#5E626A] transition-colors hover:bg-white/[0.06] hover:text-[#F4F4F5]"
+              title="Dismiss response"
+              aria-label="Dismiss response"
+            >
+              <X className="h-3 w-3" />
+            </button>
             {voiceError && <p className="text-amber-200/85">{voiceError}</p>}
             {transcript && (
               <p className="text-[#5E626A] truncate">
