@@ -40,7 +40,10 @@ export function VaultView() {
     void loadVault();
   }, []);
 
-  async function handleSaveAll(nextEntries: VaultEntry[] = entries) {
+  async function handleSaveAll(
+    nextEntries: VaultEntry[] = entries,
+    nextLanguage: string = preferredLanguage
+  ) {
     setSaving(true);
     setStatusMsg(null);
     try {
@@ -49,7 +52,7 @@ export function VaultView() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           entries: nextEntries.map(({ key, label, value }) => ({ key, label, value })),
-          preferred_language: preferredLanguage,
+          preferred_language: nextLanguage,
         }),
       });
       if (!res.ok) throw new Error("Failed to save Vault.");
@@ -57,12 +60,34 @@ export function VaultView() {
       if (parsed.success) {
         setEntries(parsed.data.entries);
         setHasSignature(parsed.data.has_signature);
+        setPreferredLanguage(parsed.data.preferred_language);
         setStatusMsg("Profile Vault saved.");
       }
     } catch {
       setStatusMsg("Could not save Vault changes.");
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleLanguageChange(nextLang: string) {
+    setPreferredLanguage(nextLang);
+    setStatusMsg(null);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/vault`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entries: [], preferred_language: nextLang }),
+      });
+      if (res.ok) {
+        const parsed = VaultListResponseSchema.safeParse(await res.json());
+        if (parsed.success) {
+          setPreferredLanguage(parsed.data.preferred_language);
+          setStatusMsg("Preferred language saved ✓");
+        }
+      }
+    } catch {
+      setStatusMsg("Could not save language preference.");
     }
   }
 
@@ -131,7 +156,7 @@ export function VaultView() {
         </div>
         <select
           value={preferredLanguage}
-          onChange={(e) => setPreferredLanguage(e.target.value)}
+          onChange={(e) => void handleLanguageChange(e.target.value)}
           className="rounded-lg border border-white/[0.10] bg-[#1C1D20] px-3 py-1.5 text-[12px] text-[#F5F5F7] focus:border-white/[0.24] focus:outline-none"
         >
           {PREFERRED_LANGUAGE_OPTIONS.map((opt) => (

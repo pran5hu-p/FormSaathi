@@ -304,51 +304,48 @@ export function AppShell() {
         </div>
       </header>
 
-      {/* Main Workspace */}
+      {/* Main Workspace — keep Forms mounted so AI replies & explanations persist across tabs */}
       <main className="mx-auto w-full max-w-7xl flex-1 px-6 py-6">
+        <div
+          className={`grid grid-cols-1 gap-6 lg:grid-cols-12 items-start ${
+            activeTab === "forms" ? "" : "hidden"
+          }`}
+        >
+          <div className="lg:col-span-7">
+            <DocumentViewer
+              form={form}
+              activePage={activePage}
+              onPageChange={setActivePage}
+              hoveredFieldId={hoveredFieldId}
+              focusedFieldId={focusedFieldId}
+              onHoverField={setHoveredFieldId}
+              onSelectField={(id) => setFocusedFieldId(id)}
+              isUploading={isUploading}
+              isDragging={isDragging}
+              onDragStateChange={setIsDragging}
+              onFileDrop={(file) => void handleFileUpload(file)}
+              onOpenPicker={() => fileInputRef.current?.click()}
+            />
+          </div>
+          <div className="lg:col-span-5">
+            <ReviewPanel
+              form={form}
+              hasSignature={hasSignature}
+              hoveredFieldId={hoveredFieldId}
+              focusedFieldId={focusedFieldId}
+              onHoverField={setHoveredFieldId}
+              onFocusField={setFocusedFieldId}
+              onUpdateField={handleUpdateField}
+              onSchemaReplace={(next) => setForm(next)}
+              onApprove={(ids) => void handleApproveAndDownload(ids)}
+              isApproving={isApproving}
+              errorMessage={errorMessage}
+            />
+          </div>
+        </div>
+
         <AnimatePresence mode="wait">
-          {activeTab === "forms" ? (
-            <motion.div
-              key="forms"
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-              className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start"
-            >
-              <div className="lg:col-span-7">
-                <DocumentViewer
-                  form={form}
-                  activePage={activePage}
-                  onPageChange={setActivePage}
-                  hoveredFieldId={hoveredFieldId}
-                  focusedFieldId={focusedFieldId}
-                  onHoverField={setHoveredFieldId}
-                  onSelectField={(id) => setFocusedFieldId(id)}
-                  isUploading={isUploading}
-                  isDragging={isDragging}
-                  onDragStateChange={setIsDragging}
-                  onFileDrop={(file) => void handleFileUpload(file)}
-                  onOpenPicker={() => fileInputRef.current?.click()}
-                />
-              </div>
-              <div className="lg:col-span-5">
-                <ReviewPanel
-                  form={form}
-                  hasSignature={hasSignature}
-                  hoveredFieldId={hoveredFieldId}
-                  focusedFieldId={focusedFieldId}
-                  onHoverField={setHoveredFieldId}
-                  onFocusField={setFocusedFieldId}
-                  onUpdateField={handleUpdateField}
-                  onSchemaReplace={(next) => setForm(next)}
-                  onApprove={(ids) => void handleApproveAndDownload(ids)}
-                  isApproving={isApproving}
-                  errorMessage={errorMessage}
-                />
-              </div>
-            </motion.div>
-          ) : activeTab === "vault" ? (
+          {activeTab === "vault" ? (
             <motion.div
               key="vault"
               initial={{ opacity: 0, y: 8 }}
@@ -358,7 +355,7 @@ export function AppShell() {
             >
               <VaultView />
             </motion.div>
-          ) : (
+          ) : activeTab === "signature" ? (
             <motion.div
               key="signature"
               initial={{ opacity: 0, y: 8 }}
@@ -371,7 +368,7 @@ export function AppShell() {
                 onSignatureSaved={() => setHasSignature(true)}
               />
             </motion.div>
-          )}
+          ) : null}
         </AnimatePresence>
       </main>
     </div>

@@ -86,6 +86,7 @@ export function ReviewPanel({
   const [savingVaultId, setSavingVaultId] = useState<string | null>(null);
   const [explanations, setExplanations] = useState<Record<string, string>>({});
   const [explainingId, setExplainingId] = useState<string | null>(null);
+  const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
   const [listeningId, setListeningId] = useState<string | null>(null);
   const [openHintId, setOpenHintId] = useState<string | null>(null);
   const explainAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -215,17 +216,16 @@ export function ReviewPanel({
       setListeningId(null);
       return;
     }
-    setListeningId(fieldId);
+    if (loadingAudioId === fieldId) return;
+
+    setLoadingAudioId(fieldId);
     try {
       const res = await fetch(`${API_BASE_URL}/api/forms/${form.form_id}/explain-field`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ field_id: fieldId, with_audio: true }),
       });
-      if (!res.ok) {
-        setListeningId(null);
-        return;
-      }
+      if (!res.ok) return;
       const parsed = ExplainFieldResponseSchema.safeParse(await res.json());
       if (parsed.success) {
         setExplanations((prev) => ({ ...prev, [fieldId]: parsed.data.explanation }));
@@ -235,13 +235,14 @@ export function ReviewPanel({
           explainAudioRef.current = audio;
           audio.onended = () => setListeningId(null);
           audio.onerror = () => setListeningId(null);
+          setLoadingAudioId(null);
+          setListeningId(fieldId);
           await audio.play().catch(() => setListeningId(null));
           return;
         }
       }
-      setListeningId(null);
-    } catch {
-      setListeningId(null);
+    } finally {
+      setLoadingAudioId(null);
     }
   }
 
@@ -516,10 +517,16 @@ export function ReviewPanel({
                       <p>{explanations[field.id] ?? field.explanation ?? "No explanation available."}</p>
                       <button
                         type="button"
+                        disabled={loadingAudioId === field.id}
                         onClick={() => void handleListenExplanation(field.id)}
-                        className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-violet-500/30 bg-violet-500/15 px-2.5 py-0.5 text-[10px] font-medium text-violet-200 transition-colors hover:bg-violet-500/25"
+                        className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-violet-500/30 bg-violet-500/15 px-2.5 py-0.5 text-[10px] font-medium text-violet-200 transition-colors hover:bg-violet-500/25 disabled:opacity-70"
                       >
-                        {listeningId === field.id ? (
+                        {loadingAudioId === field.id ? (
+                          <>
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            <span>Loading audio...</span>
+                          </>
+                        ) : listeningId === field.id ? (
                           <>
                             <Square className="h-2.5 w-2.5 fill-current" />
                             <span>Stop Audio</span>

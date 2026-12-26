@@ -1,3 +1,4 @@
+import base64
 from io import BytesIO
 from pathlib import Path
 import re
@@ -6,8 +7,11 @@ from uuid import uuid4
 
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import ArrayObject, DictionaryObject, NameObject
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen import canvas
 
 from app.adapters.base import FormAdapter
+from app.adapters.scanned_pdf import _find_signature_bbox_in_pdf
 from app.schemas.form import (
     BoundingBox,
     CanonicalFormSchema,
@@ -15,6 +19,7 @@ from app.schemas.form import (
     FieldType,
     FormField,
 )
+from app.services.store import get_signature_png
 
 _RADIO_FLAG = 1 << 15  # PDF spec bit 16 (1-indexed)
 _PUSHBUTTON_FLAG = 1 << 16  # PDF spec bit 17
@@ -417,6 +422,46 @@ class AcroFormAdapter(FormAdapter):
                     text_updates,
                     auto_regenerate=False,
                 )
+
+        # Stamp saved signature above "Student Signature" / "Sign" text if available
+        sig_bytes: bytes | None = None
+        sig_bbox: BoundingBox | None = None
+        for f in schema.fields:
+            if f.type == FieldType.SIGNATURE and isinstance(f.value, str) and f.value.startswith("data:image/"):
+                try:
+                    sig_bytes = base64.b64decode(f.value.split(",", 1)[1])
+                    sig_bbox = f.bbox
+                    break
+                except Exception:
+                    sig_bytes = None
+        if sig_bytes is None:
+            sig_bytes = get_signature_png()
+
+        if sig_bytes and len(writer.pages) > 0:
+            sig_page_num = sig_bbox.page if sig_bbox else len(writer.pages)
+            target_page = writer.pages[min(sig_page_num, len(writer.pages)) - 1]
+            resolved_bbox = sig_bbox or _find_signature_bbox_in_pdf(target_page, sig_page_num)
+            pw = float(target_page.mediabox.width)
+            ph = float(target_page.mediabox.height)
+            x1 = resolved_bbox.x1 * pw
+            x2 = resolved_bbox.x2 * pw
+            y_top = (1.0 - resolved_bbox.y1) * ph
+            y_bottom = (1.0 - resolved_bbox.y2) * ph
+            overlay_buf = BytesIO()
+            c = canvas.Canvas(overlay_buf, pagesize=(pw, ph))
+            c.drawImage(
+                ImageReader(BytesIO(sig_bytes)),
+                x1,
+                y_bottom,
+                width=max(1.0, x2 - x1),
+                height=max(1.0, y_top - y_bottom),
+                mask="auto",
+                preserveAspectRatio=True,
+                anchor="c",
+            )
+            c.save()
+            overlay_buf.seek(0)
+            target_page.merge_page(PdfReader(overlay_buf).pages[0])
 
         out = BytesIO()
         writer.write(out)

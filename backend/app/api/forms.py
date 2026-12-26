@@ -12,7 +12,7 @@ import pypdfium2 as pdfium
 from app.adapters import AcroFormAdapter, FormAdapter, ImageFormAdapter, ScannedPDFAdapter
 from app.graph.workflow import apply_vault_fill, voice_extract_node
 from app.schemas.form import CanonicalFormSchema, FieldSource, FieldType
-from app.services.sarvam import get_sarvam_service
+from app.services.sarvam import _detect_language_mock, get_sarvam_service
 from app.services.store import (
     get_form_record,
     get_preferred_language,
@@ -270,7 +270,7 @@ async def voice_fill_form(
         )
     elif transcript and transcript.strip():
         spoken_text = transcript.strip()
-        lang_code = get_preferred_language()
+        lang_code = _detect_language_mock(spoken_text)
     else:
         raise HTTPException(
             status_code=400,
@@ -338,7 +338,8 @@ async def explain_form_field(
         raise HTTPException(status_code=404, detail="Field not found in form.")
 
     sarvam = get_sarvam_service()
-    target_lang = payload.language or get_preferred_language()
+    # Language precedence: explicit request -> last language spoken on this form -> Vault default
+    target_lang = payload.language or schema.spoken_language or get_preferred_language()
     explanation = await sarvam.explain_field(
         field_label=target.label,
         field_type=target.type.value,
