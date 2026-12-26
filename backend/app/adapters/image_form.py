@@ -14,6 +14,7 @@ from app.schemas.form import (
     FieldType,
     FormField,
 )
+from app.services.sarvam import get_sarvam_service
 
 
 def _humanize_title(filename: str) -> str:
@@ -152,15 +153,17 @@ class ImageFormAdapter(FormAdapter):
         filename: str,
         form_id: str | None = None,
     ) -> CanonicalFormSchema:
-        # TODO: replace with Sarvam Vision in Step 3
         _ = Image.open(BytesIO(file_bytes)).size  # validate image bytes
+        sarvam = get_sarvam_service()
+        detected_fields = await sarvam.parse_form_image(file_bytes, page=1)
+        fields = detected_fields if detected_fields else _sample_vision_fields()
         return CanonicalFormSchema(
             form_id=form_id or str(uuid4()),
             title=_humanize_title(filename),
             source_type="image",
             original_filename=filename,
             page_count=1,
-            fields=_sample_vision_fields(),
+            fields=fields,
         )
 
     async def fill(

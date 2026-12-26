@@ -1,16 +1,25 @@
+import base64
 from io import BytesIO
 import mimetypes
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 import pypdfium2 as pdfium
 
 from app.adapters import AcroFormAdapter, FormAdapter, ImageFormAdapter, ScannedPDFAdapter
-from app.schemas.form import CanonicalFormSchema
-from app.services.store import get_form_record, save_form_record, update_form_schema
+from app.graph.workflow import apply_vault_fill, voice_extract_node
+from app.schemas.form import CanonicalFormSchema, FieldSource, FieldType
+from app.services.sarvam import get_sarvam_service
+from app.services.store import (
+    get_form_record,
+    get_signature_png,
+    save_form_record,
+    update_form_schema,
+    upsert_vault_entries,
+)
 
 router = APIRouter(prefix="/api/forms", tags=["forms"])
 
@@ -26,10 +35,36 @@ class ExtractFormResponse(BaseModel):
     preview_url: str
 
 
+class VoiceFillResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_data: CanonicalFormSchema
+    transcript: str
+    detected_language: str
+    agent_reply: str
+    audio_base64: str | None = None
+    mock_mode: bool = False
+
+
+class ExplainFieldRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    field_id: str = Field(..., min_length=1)
+
+
+class ExplainFieldResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    field_id: str
+    explanation: str
+    mock_mode: bool = False
+
+
 class ApproveFormRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_data: CanonicalFormSchema
+    save_to_vault_field_ids: list[str] = Field(default_factory=list)
 
 
 def _select_adapter(source_type: str) -> FormAdapter:
@@ -56,7 +91,7 @@ def _guess_content_type(filename: str, fallback: str | None) -> str:
 
 @router.post("/extract", response_model=ExtractFormResponse)
 async def extract_form(file: UploadFile = File(...)) -> ExtractFormResponse:
-    """Upload a PDF or image form, detect the matching adapter, and return CanonicalFormSchema."""
+    """Upload a PDF/image form, detect adapter, normalize schema, and auto-fill from Vault."""
     filename = file.filename or "uploaded_form"
     ext = Path(filename).suffix.lower()
 
@@ -75,14 +110,16 @@ async def extract_form(file: UploadFile = File(...)) -> ExtractFormResponse:
 
     try:
         if ext in ALLOWED_PDF_EXTS:
-            if AcroFormAdapter.can_handle(file_bytes):
-                adapter: FormAdapter = AcroFormAdapter()
-            else:
-                adapter = ScannedPDFAdapter()
+            adapter: FormAdapter = (
+                AcroFormAdapter()
+                if AcroFormAdapter.can_handle(file_bytes)
+                else ScannedPDFAdapter()
+            )
         else:
             adapter = ImageFormAdapter()
 
-        schema = await adapter.extract(file_bytes, filename, form_id=form_id)
+        raw_schema = await adapter.extract(file_bytes, filename, form_id=form_id)
+        schema = apply_vault_fill(raw_schema)
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Failed to parse form: {exc}") from exc
 
@@ -153,9 +190,95 @@ async def get_form_preview(
         raise HTTPException(status_code=500, detail=f"Preview render failed: {exc}") from exc
 
 
+@router.post("/{form_id}/voice", response_model=VoiceFillResponse)
+async def voice_fill_form(
+    form_id: str,
+    audio: UploadFile | None = File(default=None),
+    transcript: str | None = Form(default=None),
+) -> VoiceFillResponse:
+    """One-Shot Ramble Mode: Saaras v4 STT -> Sarvam 105B extraction -> Bulbul TTS reply."""
+    record = get_form_record(form_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Form not found.")
+
+    schema = CanonicalFormSchema.model_validate_json(record["schema_json"])
+    sarvam = get_sarvam_service()
+
+    if audio is not None:
+        audio_bytes = await audio.read()
+        if not audio_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded audio clip is empty.")
+        spoken_text, lang_code = await sarvam.transcribe_audio(
+            audio_bytes, filename=audio.filename or "voice.webm"
+        )
+    elif transcript and transcript.strip():
+        spoken_text = transcript.strip()
+        lang_code = ""
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide either an audio file or a text transcript.",
+        )
+
+    result_state = await voice_extract_node(
+        {
+            "schema": schema,
+            "transcript": spoken_text,
+            "detected_language": lang_code,
+            "agent_reply": "",
+            "needs_followup": False,
+            "approved": False,
+        }
+    )
+    updated_schema: CanonicalFormSchema = result_state["schema"]
+    final_lang = updated_schema.spoken_language or lang_code or "en-IN"
+    agent_reply = result_state.get("agent_reply") or "Updated your form fields."
+
+    tts_bytes = await sarvam.synthesize_speech(agent_reply, language_code=final_lang)
+    audio_b64 = base64.b64encode(tts_bytes).decode("ascii") if tts_bytes else None
+
+    update_form_schema(form_id, updated_schema)
+    return VoiceFillResponse(
+        schema_data=updated_schema,
+        transcript=spoken_text,
+        detected_language=final_lang,
+        agent_reply=agent_reply,
+        audio_base64=audio_b64,
+        mock_mode=sarvam.mock_mode,
+    )
+
+
+@router.post("/{form_id}/explain-field", response_model=ExplainFieldResponse)
+async def explain_form_field(
+    form_id: str,
+    payload: ExplainFieldRequest,
+) -> ExplainFieldResponse:
+    """Explain a bureaucratic form field in plain Hinglish via Sarvam 105B."""
+    record = get_form_record(form_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Form not found.")
+
+    schema = CanonicalFormSchema.model_validate_json(record["schema_json"])
+    target = next((f for f in schema.fields if f.id == payload.field_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Field not found in form.")
+
+    sarvam = get_sarvam_service()
+    explanation = await sarvam.explain_field(
+        field_label=target.label,
+        field_type=target.type.value,
+        context_hint=schema.title,
+    )
+    return ExplainFieldResponse(
+        field_id=target.id,
+        explanation=explanation,
+        mock_mode=sarvam.mock_mode,
+    )
+
+
 @router.post("/{form_id}/approve")
 async def approve_and_fill_form(form_id: str, payload: ApproveFormRequest) -> Response:
-    """HITL Gate: consume the validated, user-approved schema and return the filled document."""
+    """HITL Gate: persist opted-in Vault fields, stamp signature, and return filled document."""
     record = get_form_record(form_id)
     if record is None:
         raise HTTPException(status_code=404, detail="Form not found.")
@@ -167,6 +290,48 @@ async def approve_and_fill_form(form_id: str, payload: ApproveFormRequest) -> Re
     schema = payload.schema_data
     if schema.form_id != form_id:
         raise HTTPException(status_code=400, detail="form_id mismatch between URL and schema.")
+
+    # Live Vault Learning: persist reusable fields user opted to save
+    save_ids = set(payload.save_to_vault_field_ids)
+    if save_ids:
+        entries_to_save = []
+        for field in schema.fields:
+            if (
+                field.id in save_ids
+                and field.is_reusable
+                and field.type in {FieldType.TEXT, FieldType.DATE, FieldType.NUMBER}
+                and field.value is not None
+                and str(field.value).strip() != ""
+            ):
+                entries_to_save.append(
+                    {
+                        "key": field.target_ref.lower().replace(" ", "_"),
+                        "label": field.label,
+                        "value": str(field.value).strip(),
+                    }
+                )
+        if entries_to_save:
+            upsert_vault_entries(entries_to_save)
+
+    # Stamp saved signature PNG if any signature field is empty and vault has one
+    sig_bytes = get_signature_png()
+    if sig_bytes:
+        sig_data_url = f"data:image/png;base64,{base64.b64encode(sig_bytes).decode('ascii')}"
+        patched_fields = []
+        for field in schema.fields:
+            if field.type == FieldType.SIGNATURE and not field.value:
+                patched_fields.append(
+                    field.model_copy(
+                        update={
+                            "value": sig_data_url,
+                            "source": FieldSource.VAULT,
+                            "confidence": 1.0,
+                        }
+                    )
+                )
+            else:
+                patched_fields.append(field)
+        schema = schema.model_copy(update={"fields": patched_fields})
 
     adapter = _select_adapter(record["source_type"])
     try:

@@ -1,0 +1,197 @@
+"""Minimal LangGraph workflow for FormSathi Phase 1.
+
+Nodes: vault_fill -> voice_extract -> hitl_review (interrupt gate) -> fill_output.
+LangGraph operates strictly on CanonicalFormSchema — never raw PDF/image bytes.
+"""
+
+from __future__ import annotations
+
+import base64
+from typing import TypedDict
+
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
+
+from app.schemas.form import CanonicalFormSchema, FieldSource, FieldType, FormField
+from app.services.sarvam import get_sarvam_service
+from app.services.store import get_signature_png, get_vault_map
+
+
+class FormWorkflowState(TypedDict):
+    schema: CanonicalFormSchema
+    transcript: str
+    detected_language: str
+    agent_reply: str
+    needs_followup: bool
+    approved: bool
+
+
+_VAULT_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "full_name": ("full name", "full_name", "applicant name", "student name", "name"),
+    "roll_number": ("roll number", "roll_number", "roll no", "roll"),
+    "email": ("email", "e-mail"),
+    "phone": ("phone", "mobile", "contact number", "contact"),
+    "emergency_contact": ("emergency contact", "emergency_contact", "emergency"),
+    "blood_group": ("blood group", "blood_group", "blood"),
+    "hostel_room": ("hostel room", "hostel_room", "hostel", "room no"),
+    "address": ("residential address", "address"),
+    "dob": ("date of birth", "dob"),
+}
+
+
+def _match_vault_value(field: FormField, vault: dict[str, str]) -> str | None:
+    hay = f"{field.target_ref} {field.label}".lower().replace("_", " ")
+    # Exact key match first
+    for key, val in vault.items():
+        if not val:
+            continue
+        key_clean = key.lower().replace("_", " ")
+        if key_clean == field.target_ref.lower().replace("_", " ") or key_clean == field.label.lower():
+            return val
+    # Synonym match
+    for key, synonyms in _VAULT_SYNONYMS.items():
+        val = vault.get(key)
+        if not val:
+            continue
+        if any(s in hay for s in synonyms):
+            # Avoid filling Emergency Contact with regular phone unless exact match
+            if key == "phone" and "emergency" in hay:
+                continue
+            return val
+    return None
+
+
+def apply_vault_fill(schema: CanonicalFormSchema) -> CanonicalFormSchema:
+    """Populate matching fields from the Profile Vault and attach saved signature."""
+    vault = get_vault_map()
+    sig_bytes = get_signature_png()
+    sig_data_url = (
+        f"data:image/png;base64,{base64.b64encode(sig_bytes).decode('ascii')}"
+        if sig_bytes
+        else None
+    )
+
+    updated_fields: list[FormField] = []
+    for field in schema.fields:
+        if field.value is not None and field.value != "":
+            updated_fields.append(field)
+            continue
+
+        if field.type == FieldType.SIGNATURE and sig_data_url:
+            updated_fields.append(
+                field.model_copy(
+                    update={
+                        "value": sig_data_url,
+                        "confidence": 1.0,
+                        "source": FieldSource.VAULT,
+                    }
+                )
+            )
+            continue
+
+        if field.type in {FieldType.TEXT, FieldType.DATE, FieldType.NUMBER}:
+            matched = _match_vault_value(field, vault)
+            if matched:
+                updated_fields.append(
+                    field.model_copy(
+                        update={
+                            "value": matched,
+                            "confidence": 0.96,
+                            "source": FieldSource.VAULT,
+                        }
+                    )
+                )
+                continue
+
+        updated_fields.append(field)
+
+    return schema.model_copy(update={"fields": updated_fields})
+
+
+async def vault_fill_node(state: FormWorkflowState) -> dict:
+    updated = apply_vault_fill(state["schema"])
+    return {"schema": updated}
+
+
+async def voice_extract_node(state: FormWorkflowState) -> dict:
+    transcript = state.get("transcript", "").strip()
+    schema = state["schema"]
+    if not transcript:
+        missing = [
+            f for f in schema.fields if f.value is None or f.confidence < 0.75
+        ]
+        return {"needs_followup": bool(missing)}
+
+    sarvam = get_sarvam_service()
+    vault = get_vault_map()
+    result = await sarvam.extract_fields_from_text(
+        transcript=transcript,
+        schema=schema,
+        vault_data=vault,
+        detected_language=state.get("detected_language") or None,
+    )
+
+    updates_by_id = {u.field_id: u for u in result.updates}
+    new_fields: list[FormField] = []
+    for field in schema.fields:
+        upd = updates_by_id.get(field.id)
+        if upd is not None:
+            new_fields.append(
+                field.model_copy(
+                    update={
+                        "value": upd.value,
+                        "confidence": upd.confidence,
+                        "source": FieldSource.VOICE,
+                        "source_snippet": upd.source_snippet,
+                    }
+                )
+            )
+        else:
+            new_fields.append(field)
+
+    updated_schema = schema.model_copy(
+        update={
+            "fields": new_fields,
+            "spoken_language": state.get("detected_language") or schema.spoken_language,
+        }
+    )
+    return {
+        "schema": updated_schema,
+        "agent_reply": result.agent_reply,
+        "needs_followup": result.needs_followup,
+    }
+
+
+async def hitl_review_node(state: FormWorkflowState) -> dict:
+    """Mandatory HITL interrupt gate before generating any downloadable file."""
+    decision = interrupt(
+        {
+            "form_id": state["schema"].form_id,
+            "message": "Please review and approve all fields before downloading.",
+        }
+    )
+    return {"approved": bool(decision)}
+
+
+async def fill_output_node(state: FormWorkflowState) -> dict:
+    return {"approved": state.get("approved", True)}
+
+
+def build_form_workflow():
+    graph = StateGraph(FormWorkflowState)
+    graph.add_node("vault_fill", vault_fill_node)
+    graph.add_node("voice_extract", voice_extract_node)
+    graph.add_node("hitl_review", hitl_review_node)
+    graph.add_node("fill_output", fill_output_node)
+
+    graph.add_edge(START, "vault_fill")
+    graph.add_edge("vault_fill", "voice_extract")
+    graph.add_edge("voice_extract", "hitl_review")
+    graph.add_edge("hitl_review", "fill_output")
+    graph.add_edge("fill_output", END)
+
+    return graph.compile(checkpointer=MemorySaver())
+
+
+form_workflow = build_form_workflow()

@@ -57,10 +57,43 @@ export const ExtractFormResponseSchema = z.object({
   preview_url: z.string().min(1),
 });
 
+export const VoiceFillResponseSchema = z.object({
+  schema_data: CanonicalFormSchema,
+  transcript: z.string(),
+  detected_language: z.string(),
+  agent_reply: z.string(),
+  audio_base64: z.string().nullable().default(null),
+  mock_mode: z.boolean().default(false),
+});
+
+export const ExplainFieldResponseSchema = z.object({
+  field_id: z.string(),
+  explanation: z.string(),
+  mock_mode: z.boolean().default(false),
+});
+
+export const VaultEntrySchema = z.object({
+  key: z.string().min(1),
+  label: z.string(),
+  value: z.string(),
+  updated_at: z.string().nullable().optional(),
+});
+
+export const VaultListResponseSchema = z.object({
+  entries: z.array(VaultEntrySchema),
+  has_signature: z.boolean(),
+});
+
+export const SignatureStatusResponseSchema = z.object({
+  has_signature: z.boolean(),
+});
+
 export type FieldSource = z.infer<typeof FieldSourceSchema>;
 export type FormField = z.infer<typeof FormFieldSchema>;
 export type CanonicalForm = z.infer<typeof CanonicalFormSchema>;
 export type ExtractFormResponse = z.infer<typeof ExtractFormResponseSchema>;
+export type VoiceFillResponse = z.infer<typeof VoiceFillResponseSchema>;
+export type VaultEntry = z.infer<typeof VaultEntrySchema>;
 
 export const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") ?? "http://localhost:8000";

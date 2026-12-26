@@ -4,6 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from app.api.forms import router as forms_router
+from app.api.vault import router as vault_router
 
 load_dotenv()
 
@@ -22,6 +23,7 @@ app.add_middleware(
 )
 
 app.include_router(forms_router)
+app.include_router(vault_router)
 
 
 class HealthResponse(BaseModel):

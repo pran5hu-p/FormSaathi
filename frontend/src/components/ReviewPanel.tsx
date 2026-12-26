@@ -8,18 +8,32 @@ import {
   Download,
   HelpCircle,
   Loader2,
+  Mic,
   PenTool,
+  Send,
+  Square,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
-import type { CanonicalForm, FieldSource, FormField } from "@/lib/schemas";
+import {
+  API_BASE_URL,
+  ExplainFieldResponseSchema,
+  VoiceFillResponseSchema,
+  type CanonicalForm,
+  type FieldSource,
+  type FormField,
+} from "@/lib/schemas";
 
 interface ReviewPanelProps {
   form: CanonicalForm | null;
+  hasSignature: boolean;
   hoveredFieldId: string | null;
   focusedFieldId: string | null;
   onHoverField: (fieldId: string | null) => void;
   onFocusField: (fieldId: string | null) => void;
   onUpdateField: (fieldId: string, value: string | boolean | null) => void;
-  onApprove: () => void;
+  onSchemaReplace: (schema: CanonicalForm) => void;
+  onApprove: (saveToVaultFieldIds: string[]) => void;
   isApproving: boolean;
   errorMessage: string | null;
 }
@@ -52,31 +66,143 @@ function isFieldFilled(field: FormField): boolean {
 
 export function ReviewPanel({
   form,
+  hasSignature,
   hoveredFieldId,
   focusedFieldId,
   onHoverField,
   onFocusField,
   onUpdateField,
+  onSchemaReplace,
   onApprove,
   isApproving,
   errorMessage,
 }: ReviewPanelProps) {
   const inputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+
   const [saveToVaultMap, setSaveToVaultMap] = useState<Record<string, boolean>>({});
-  const [hintFieldId, setHintFieldId] = useState<string | null>(null);
+  const [explanations, setExplanations] = useState<Record<string, string>>({});
+  const [explainingId, setExplainingId] = useState<string | null>(null);
+  const [openHintId, setOpenHintId] = useState<string | null>(null);
+
+  const [isRecording, setIsRecording] = useState(false);
+  const [isProcessingVoice, setIsProcessingVoice] = useState(false);
+  const [quickText, setQuickText] = useState("");
+  const [transcript, setTranscript] = useState<string | null>(null);
+  const [detectedLang, setDetectedLang] = useState<string | null>(null);
+  const [agentReply, setAgentReply] = useState<string | null>(null);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [isMuted, setIsMuted] = useState(false);
 
   useEffect(() => {
     if (!focusedFieldId) return;
     const row = rowRefs.current[focusedFieldId];
-    if (row) {
-      row.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    }
+    if (row) row.scrollIntoView({ behavior: "smooth", block: "nearest" });
     const input = inputRefs.current[focusedFieldId];
-    if (input) {
-      input.focus();
-    }
+    if (input) input.focus();
   }, [focusedFieldId]);
+
+  async function submitVoicePayload(body: FormData) {
+    if (!form) return;
+    setVoiceError(null);
+    setIsProcessingVoice(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/forms/${form.form_id}/voice`, {
+        method: "POST",
+        body,
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: "Voice extraction failed." }));
+        throw new Error(typeof err.detail === "string" ? err.detail : "Voice extraction failed.");
+      }
+      const parsed = VoiceFillResponseSchema.safeParse(await res.json());
+      if (!parsed.success) throw new Error("Unexpected voice response.");
+
+      onSchemaReplace(parsed.data.schema_data);
+      setTranscript(parsed.data.transcript);
+      setDetectedLang(parsed.data.detected_language);
+      setAgentReply(parsed.data.agent_reply);
+
+      if (!isMuted && parsed.data.audio_base64) {
+        const audio = new Audio(`data:audio/wav;base64,${parsed.data.audio_base64}`);
+        void audio.play().catch(() => undefined);
+      }
+    } catch (err) {
+      setVoiceError(err instanceof Error ? err.message : "Voice extraction failed.");
+    } finally {
+      setIsProcessingVoice(false);
+    }
+  }
+
+  async function handleToggleRecording() {
+    if (isRecording) {
+      mediaRecorderRef.current?.stop();
+      setIsRecording(false);
+      return;
+    }
+    setVoiceError(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      audioChunksRef.current = [];
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) audioChunksRef.current.push(e.data);
+      };
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(audioChunksRef.current, { type: "audio/webm" });
+        const fd = new FormData();
+        fd.append("audio", blob, "ramble.webm");
+        void submitVoicePayload(fd);
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setIsRecording(true);
+    } catch {
+      setVoiceError("Mic access blocked. You can use the quick-text box below.");
+    }
+  }
+
+  function handleQuickTextSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const cleaned = quickText.trim();
+    if (!cleaned) return;
+    const fd = new FormData();
+    fd.append("transcript", cleaned);
+    setQuickText("");
+    void submitVoicePayload(fd);
+  }
+
+  async function handleExplainField(fieldId: string) {
+    if (!form) return;
+    if (openHintId === fieldId) {
+      setOpenHintId(null);
+      return;
+    }
+    setOpenHintId(fieldId);
+    if (explanations[fieldId]) return;
+
+    setExplainingId(fieldId);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/forms/${form.form_id}/explain-field`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ field_id: fieldId }),
+      });
+      if (!res.ok) return;
+      const parsed = ExplainFieldResponseSchema.safeParse(await res.json());
+      if (parsed.success) {
+        setExplanations((prev) => ({
+          ...prev,
+          [fieldId]: parsed.data.explanation,
+        }));
+      }
+    } finally {
+      setExplainingId(null);
+    }
+  }
 
   if (!form) {
     return (
@@ -86,8 +212,8 @@ export function ReviewPanel({
             HITL Review &amp; Triage
           </h2>
           <p className="mt-1 text-[12px] leading-relaxed text-[#8E9299]">
-            Upload a PDF or image form on the left to inspect extracted fields, edit values,
-            and preview exact bounding-box alignment before downloading.
+            Upload a PDF or image form on the left to auto-fill from your Profile Vault,
+            speak multiple details in Ramble Mode, and review every bounding box before download.
           </p>
         </div>
 
@@ -98,7 +224,7 @@ export function ReviewPanel({
             <code className="rounded bg-[#1C1D20] px-1.5 py-0.5 font-mono text-[11px] text-[#F5F5F7]">
               backend/tmp/sample_hostel_leave.pdf
             </code>{" "}
-            to test real PDF extraction and download.
+            to test Vault auto-fill, Ramble Mode, and PDF download.
           </p>
         </div>
 
@@ -119,16 +245,108 @@ export function ReviewPanel({
     (f) => isFieldFilled(f) && f.confidence < 0.75
   ).length;
   const missingCount = total - filledCount;
-
   const filledPct = total > 0 ? (filledCount / total) * 100 : 0;
   const reviewPct = total > 0 ? (needsReviewCount / total) * 100 : 0;
 
+  const selectedVaultIds = Object.entries(saveToVaultMap)
+    .filter(([, checked]) => checked)
+    .map(([id]) => id);
+
   return (
-    <aside className="flex max-h-[82vh] flex-col rounded-2xl border border-white/[0.08] bg-[#1C1D20] p-5">
-      {/* Triage Progress Header */}
-      <div className="pb-4 border-b border-white/[0.08]">
+    <aside className="flex max-h-[84vh] flex-col rounded-2xl border border-white/[0.08] bg-[#1C1D20] p-5">
+      {/* Voice / One-Shot Ramble Mode Card */}
+      <div className="mb-4 rounded-xl border border-white/[0.08] bg-[#131416] p-3.5">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-[15px] font-semibold text-[#F5F5F7]">
+          <div className="flex items-center gap-2">
+            <span
+              className={`h-2 w-2 rounded-full ${
+                isRecording
+                  ? "bg-amber-400 animate-ping"
+                  : isProcessingVoice
+                  ? "bg-violet-400 animate-pulse"
+                  : "bg-violet-400/70"
+              }`}
+            />
+            <span className="text-[12px] font-semibold text-[#F5F5F7]">
+              Ramble Mode
+            </span>
+            {detectedLang && (
+              <span className="rounded-full border border-violet-500/30 bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-300">
+                {detectedLang}
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setIsMuted((m) => !m)}
+            className="rounded-full p-1 text-[#8E9299] transition-colors hover:bg-white/[0.06] hover:text-[#F5F5F7]"
+            title={isMuted ? "Unmute Bulbul TTS" : "Mute Bulbul TTS"}
+            aria-label="Toggle TTS mute"
+          >
+            {isMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+          </button>
+        </div>
+
+        <div className="mt-2.5 flex items-center gap-2">
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.96 }}
+            disabled={isProcessingVoice}
+            onClick={() => void handleToggleRecording()}
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-medium transition-colors ${
+              isRecording
+                ? "bg-amber-400 text-[#111214]"
+                : "bg-violet-500/20 text-violet-200 border border-violet-400/30 hover:bg-violet-500/30"
+            }`}
+          >
+            {isProcessingVoice ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : isRecording ? (
+              <Square className="h-3 w-3 fill-current" />
+            ) : (
+              <Mic className="h-3.5 w-3.5" />
+            )}
+            <span>{isRecording ? "Stop" : "Speak"}</span>
+          </motion.button>
+
+          <form onSubmit={handleQuickTextSubmit} className="flex flex-1 items-center gap-1.5">
+            <input
+              type="text"
+              value={quickText}
+              onChange={(e) => setQuickText(e.target.value)}
+              placeholder="Or type Hinglish / English note..."
+              className="w-full rounded-full border border-white/[0.08] bg-[#1C1D20] px-3 py-1.5 text-[12px] text-[#F5F5F7] placeholder:text-[#6B7078] focus:border-white/[0.24] focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!quickText.trim() || isProcessingVoice}
+              className="rounded-full bg-[#2A2C30] p-1.5 text-[#F5F5F7] border border-white/[0.08] transition-opacity hover:opacity-90 disabled:opacity-40"
+              aria-label="Send transcript"
+            >
+              <Send className="h-3.5 w-3.5" />
+            </button>
+          </form>
+        </div>
+
+        {voiceError && <p className="mt-2 text-[11px] text-amber-300">{voiceError}</p>}
+
+        {transcript && (
+          <p className="mt-2 text-[11px] text-[#8E9299]">
+            <span className="text-[#F5F5F7]/80 font-medium">Heard:</span> {transcript}
+          </p>
+        )}
+        {agentReply && (
+          <p className="mt-1 rounded-lg bg-violet-500/10 border border-violet-500/20 px-2.5 py-1.5 text-[11px] text-violet-200">
+            {agentReply}
+          </p>
+        )}
+      </div>
+
+      {/* Triage Progress Header */}
+      <div className="pb-3.5 border-b border-white/[0.08]">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-[14px] font-semibold text-[#F5F5F7]">
             HITL Review &amp; Triage
           </h2>
           <span className="text-[12px] font-medium text-[#F5F5F7]">
@@ -136,7 +354,7 @@ export function ReviewPanel({
           </span>
         </div>
 
-        <p className="mt-1 text-[12px] text-[#8E9299]">
+        <p className="mt-1 text-[11px] text-[#8E9299]">
           <span className="text-emerald-300/90">{filledCount}/{total} filled</span>
           {" • "}
           <span className="text-violet-300/90">{needsReviewCount} needs review</span>
@@ -144,7 +362,7 @@ export function ReviewPanel({
           <span className="text-amber-300/90">{missingCount} missing</span>
         </p>
 
-        <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-[#131416] flex">
+        <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[#131416] flex">
           <div
             className="h-full bg-emerald-400 transition-all duration-300"
             style={{ width: `${Math.max(0, filledPct - reviewPct)}%` }}
@@ -157,7 +375,7 @@ export function ReviewPanel({
       </div>
 
       {/* Scrollable Field Rows */}
-      <div className="my-4 flex-1 space-y-2.5 overflow-y-auto pr-1">
+      <div className="my-3.5 flex-1 space-y-2.5 overflow-y-auto pr-1">
         {form.fields.map((field) => {
           const badge = SOURCE_BADGE[field.source];
           const isActive = hoveredFieldId === field.id || focusedFieldId === field.id;
@@ -176,13 +394,12 @@ export function ReviewPanel({
               }}
               onMouseEnter={() => onHoverField(field.id)}
               onMouseLeave={() => onHoverField(null)}
-              className={`rounded-xl border p-3.5 transition-colors ${
+              className={`rounded-xl border p-3 transition-colors ${
                 isActive
                   ? "border-white/[0.24] bg-[#22242A]"
                   : "border-white/[0.07] bg-[#131416] hover:border-white/[0.14]"
               }`}
             >
-              {/* Row Top */}
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span className="truncate text-[13px] font-medium text-[#F5F5F7]">
@@ -195,11 +412,9 @@ export function ReviewPanel({
                   )}
                   <button
                     type="button"
-                    onClick={() =>
-                      setHintFieldId((prev) => (prev === field.id ? null : field.id))
-                    }
+                    onClick={() => void handleExplainField(field.id)}
                     className="rounded-full p-0.5 text-[#8E9299] transition-colors hover:bg-white/[0.06] hover:text-[#F5F5F7]"
-                    title="Explain this field (coming in Step 4)"
+                    title="Explain this field in Hinglish"
                     aria-label={`Explain ${field.label}`}
                   >
                     <HelpCircle className="h-3.5 w-3.5" />
@@ -219,15 +434,20 @@ export function ReviewPanel({
                 </div>
               </div>
 
-              {hintFieldId === field.id && (
-                <p className="mt-2 rounded-lg border border-white/[0.06] bg-[#1C1D20] px-2.5 py-1.5 text-[11px] text-[#8E9299]">
-                  {field.explanation ??
-                    "Hinglish jargon explainer will connect to Sarvam 105B in Step 4."}
-                </p>
+              {openHintId === field.id && (
+                <div className="mt-2 rounded-lg border border-white/[0.06] bg-[#1C1D20] px-2.5 py-2 text-[11px] leading-relaxed text-[#C9CCD1]">
+                  {explainingId === field.id ? (
+                    <span className="inline-flex items-center gap-1.5 text-[#8E9299]">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      Explaining...
+                    </span>
+                  ) : (
+                    explanations[field.id] ?? field.explanation ?? "No explanation available."
+                  )}
+                </div>
               )}
 
-              {/* Input Control */}
-              <div className="mt-2.5">
+              <div className="mt-2">
                 {field.type === "checkbox" ? (
                   <button
                     type="button"
@@ -270,26 +490,30 @@ export function ReviewPanel({
                     })}
                   </div>
                 ) : field.type === "signature" ? (
-                  <div className="flex items-center justify-between rounded-lg border border-dashed border-white/[0.12] bg-[#1C1D20] px-3 py-2 text-[12px] text-[#8E9299]">
-                    <span className="flex items-center gap-2">
-                      <PenTool className="h-3.5 w-3.5 text-violet-300" />
-                      {typeof field.value === "string" && field.value.startsWith("data:image/")
-                        ? "Signature attached"
-                        : "Signature pad coming in next step"}
-                    </span>
+                  <div className="rounded-lg border border-dashed border-white/[0.12] bg-[#1C1D20] px-3 py-2">
+                    {hasSignature || (typeof field.value === "string" && field.value.startsWith("data:image/")) ? (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[12px] text-emerald-300">Vault signature ready to stamp</span>
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={`${API_BASE_URL}/api/vault/signature`}
+                          alt="Saved signature"
+                          className="h-8 rounded bg-white px-2 py-0.5 object-contain"
+                        />
+                      </div>
+                    ) : (
+                      <span className="flex items-center gap-2 text-[12px] text-[#8E9299]">
+                        <PenTool className="h-3.5 w-3.5 text-violet-300" />
+                        Draw &amp; save in the Signature tab
+                      </span>
+                    )}
                   </div>
                 ) : (
                   <input
                     ref={(el) => {
                       inputRefs.current[field.id] = el;
                     }}
-                    type={
-                      field.type === "number"
-                        ? "text"
-                        : field.type === "date"
-                        ? "text"
-                        : "text"
-                    }
+                    type="text"
                     inputMode={field.type === "number" ? "tel" : "text"}
                     value={field.value === null ? "" : String(field.value)}
                     placeholder={
@@ -307,8 +531,7 @@ export function ReviewPanel({
                 )}
               </div>
 
-              {/* Save to Vault Stub */}
-              {field.is_reusable && (
+              {field.is_reusable && field.source !== "vault" && isFilled && (
                 <button
                   type="button"
                   onClick={() =>
@@ -326,8 +549,8 @@ export function ReviewPanel({
                   <BookmarkPlus className="h-3 w-3" />
                   <span>
                     {saveToVaultMap[field.id]
-                      ? "Queued for Profile Vault"
-                      : "Save to Vault"}
+                      ? "Will save to Profile Vault on approve"
+                      : "Save to Profile Vault for future forms?"}
                   </span>
                 </button>
               )}
@@ -337,7 +560,7 @@ export function ReviewPanel({
       </div>
 
       {/* Footer Action */}
-      <div className="border-t border-white/[0.08] pt-4">
+      <div className="border-t border-white/[0.08] pt-3.5">
         {errorMessage && (
           <p className="mb-3 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-[12px] text-rose-300">
             {errorMessage}
@@ -348,7 +571,7 @@ export function ReviewPanel({
           type="button"
           whileTap={{ scale: 0.98 }}
           disabled={isApproving}
-          onClick={onApprove}
+          onClick={() => onApprove(selectedVaultIds)}
           className="flex w-full items-center justify-center gap-2 rounded-full bg-[#FFFFFF] px-4 py-2.5 text-[13px] font-semibold text-[#111214] shadow-sm transition-opacity hover:opacity-90 disabled:opacity-50"
         >
           {isApproving ? (

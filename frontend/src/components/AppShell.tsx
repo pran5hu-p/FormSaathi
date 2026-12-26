@@ -14,10 +14,13 @@ import {
   API_BASE_URL,
   ExtractFormResponseSchema,
   HealthResponseSchema,
+  VaultListResponseSchema,
   type CanonicalForm,
 } from "@/lib/schemas";
 import { DocumentViewer } from "./DocumentViewer";
 import { ReviewPanel } from "./ReviewPanel";
+import { SignaturePadView } from "./SignaturePadView";
+import { VaultView } from "./VaultView";
 
 type NavTab = "forms" | "vault" | "signature";
 type BackendStatus = "checking" | "online" | "offline";
@@ -38,6 +41,7 @@ export function AppShell() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [activeTab, setActiveTab] = useState<NavTab>("forms");
   const [backendStatus, setBackendStatus] = useState<BackendStatus>("checking");
+  const [hasSignature, setHasSignature] = useState(false);
 
   const [form, setForm] = useState<CanonicalForm | null>(null);
   const [activePage, setActivePage] = useState(1);
@@ -68,8 +72,22 @@ export function AppShell() {
     }
   }
 
+  async function refreshSignatureStatus() {
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/vault`, { cache: "no-store" });
+      if (!res.ok) return;
+      const parsed = VaultListResponseSchema.safeParse(await res.json());
+      if (parsed.success) {
+        setHasSignature(parsed.data.has_signature);
+      }
+    } catch {
+      // ignore if API is offline
+    }
+  }
+
   useEffect(() => {
     void checkBackendHealth();
+    void refreshSignatureStatus();
   }, []);
 
   async function handleFileUpload(file: File) {
@@ -132,7 +150,7 @@ export function AppShell() {
     });
   }
 
-  async function handleApproveAndDownload() {
+  async function handleApproveAndDownload(saveToVaultFieldIds: string[]) {
     if (!form) return;
     setErrorMessage(null);
     setIsApproving(true);
@@ -140,7 +158,10 @@ export function AppShell() {
       const res = await fetch(`${API_BASE_URL}/api/forms/${form.form_id}/approve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ schema_data: form }),
+        body: JSON.stringify({
+          schema_data: form,
+          save_to_vault_field_ids: saveToVaultFieldIds,
+        }),
       });
 
       if (!res.ok) {
@@ -205,7 +226,6 @@ export function AppShell() {
       {/* Header */}
       <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#111214]/80 backdrop-blur-xl">
         <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-4 px-6">
-          {/* Logo */}
           <div className="flex items-center gap-3">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.12] bg-[#1C1D20] text-[#F5F5F7]">
               <Sparkles className="h-4 w-4 text-violet-300" />
@@ -220,7 +240,6 @@ export function AppShell() {
             </div>
           </div>
 
-          {/* Segmented Pill Tabs */}
           <nav
             aria-label="Workspace navigation"
             className="hidden md:flex items-center rounded-full border border-white/[0.08] bg-[#1C1D20] p-1"
@@ -253,7 +272,6 @@ export function AppShell() {
             })}
           </nav>
 
-          {/* Status & Upload CTA */}
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -306,9 +324,7 @@ export function AppShell() {
                   hoveredFieldId={hoveredFieldId}
                   focusedFieldId={focusedFieldId}
                   onHoverField={setHoveredFieldId}
-                  onSelectField={(id) => {
-                    setFocusedFieldId(id);
-                  }}
+                  onSelectField={(id) => setFocusedFieldId(id)}
                   isUploading={isUploading}
                   isDragging={isDragging}
                   onDragStateChange={setIsDragging}
@@ -319,34 +335,41 @@ export function AppShell() {
               <div className="lg:col-span-5">
                 <ReviewPanel
                   form={form}
+                  hasSignature={hasSignature}
                   hoveredFieldId={hoveredFieldId}
                   focusedFieldId={focusedFieldId}
                   onHoverField={setHoveredFieldId}
                   onFocusField={setFocusedFieldId}
                   onUpdateField={handleUpdateField}
-                  onApprove={() => void handleApproveAndDownload()}
+                  onSchemaReplace={(next) => setForm(next)}
+                  onApprove={(ids) => void handleApproveAndDownload(ids)}
                   isApproving={isApproving}
                   errorMessage={errorMessage}
                 />
               </div>
             </motion.div>
-          ) : (
+          ) : activeTab === "vault" ? (
             <motion.div
-              key={activeTab}
+              key="vault"
               initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -6 }}
               transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-              className="mx-auto max-w-2xl rounded-2xl border border-white/[0.08] bg-[#1C1D20] p-8 text-center"
             >
-              <h1 className="text-[18px] font-semibold text-[#F5F5F7]">
-                {activeTab === "vault" ? "Profile Vault" : "Signature Pad"}
-              </h1>
-              <p className="mt-2 text-[13px] text-[#8E9299]">
-                {activeTab === "vault"
-                  ? "Reusable personal details and live vault learning will be wired next."
-                  : "Draw and store your transparent PNG signature to stamp onto forms automatically."}
-              </p>
+              <VaultView />
+            </motion.div>
+          ) : (
+            <motion.div
+              key="signature"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+            >
+              <SignaturePadView
+                hasSignature={hasSignature}
+                onSignatureSaved={() => setHasSignature(true)}
+              />
             </motion.div>
           )}
         </AnimatePresence>

@@ -5,6 +5,7 @@ import re
 from uuid import uuid4
 
 from pypdf import PdfReader, PdfWriter
+import pypdfium2 as pdfium
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
@@ -16,6 +17,7 @@ from app.schemas.form import (
     FieldType,
     FormField,
 )
+from app.services.sarvam import get_sarvam_service
 
 
 def _humanize_title(filename: str) -> str:
@@ -109,15 +111,35 @@ class ScannedPDFAdapter(FormAdapter):
         filename: str,
         form_id: str | None = None,
     ) -> CanonicalFormSchema:
-        # TODO: replace with Sarvam Vision in Step 3
         reader = PdfReader(BytesIO(file_bytes))
+        page_count = max(1, len(reader.pages))
+        sarvam = get_sarvam_service()
+        detected_fields: list[FormField] = []
+
+        if not sarvam.mock_mode:
+            doc = pdfium.PdfDocument(file_bytes)
+            try:
+                for page_idx in range(len(doc)):
+                    pdf_page = doc[page_idx]
+                    bitmap = pdf_page.render(scale=2.0)
+                    pil_image = bitmap.to_pil()
+                    buf = BytesIO()
+                    pil_image.save(buf, format="PNG")
+                    pdf_page.close()
+                    detected_fields.extend(
+                        await sarvam.parse_form_image(buf.getvalue(), page=page_idx + 1)
+                    )
+            finally:
+                doc.close()
+
+        fields = detected_fields if detected_fields else _sample_scanned_fields()
         return CanonicalFormSchema(
             form_id=form_id or str(uuid4()),
             title=_humanize_title(filename),
             source_type="scanned_pdf",
             original_filename=filename,
-            page_count=max(1, len(reader.pages)),
-            fields=_sample_scanned_fields(),
+            page_count=page_count,
+            fields=fields,
         )
 
     async def fill(
