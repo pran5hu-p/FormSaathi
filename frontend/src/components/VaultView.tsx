@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { motion } from "framer-motion";
-import { Loader2, Plus, Save, ShieldCheck, Trash2 } from "lucide-react";
+import { Loader2, Plus, Trash2 } from "lucide-react";
 import {
   API_BASE_URL,
   PREFERRED_LANGUAGE_OPTIONS,
@@ -61,10 +61,10 @@ export function VaultView() {
         setEntries(parsed.data.entries);
         setHasSignature(parsed.data.has_signature);
         setPreferredLanguage(parsed.data.preferred_language);
-        setStatusMsg("Profile Vault saved.");
+        setStatusMsg("Saved.");
       }
     } catch {
-      setStatusMsg("Could not save Vault changes.");
+      setStatusMsg("Could not save changes.");
     } finally {
       setSaving(false);
     }
@@ -83,7 +83,7 @@ export function VaultView() {
         const parsed = VaultListResponseSchema.safeParse(await res.json());
         if (parsed.success) {
           setPreferredLanguage(parsed.data.preferred_language);
-          setStatusMsg("Preferred language saved ✓");
+          setStatusMsg("Preferred language saved.");
         }
       }
     } catch {
@@ -116,7 +116,6 @@ export function VaultView() {
       if (parsed.success) {
         setEntries(parsed.data.entries);
         setHasSignature(parsed.data.has_signature);
-        setPreferredLanguage(parsed.data.preferred_language);
       }
     } catch {
       setStatusMsg("Could not delete entry.");
@@ -124,61 +123,60 @@ export function VaultView() {
   }
 
   return (
-    <section className="mx-auto max-w-3xl rounded-2xl border border-white/[0.08] bg-[#1C1D20] p-6">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-4">
+    <section className="mx-auto max-w-2xl">
+      <div className="flex flex-wrap items-baseline justify-between gap-4 border-b border-white/[0.06] pb-5">
         <div>
-          <h1 className="flex items-center gap-2 text-[18px] font-semibold tracking-tight text-[#F5F5F7]">
-            <ShieldCheck className="h-5 w-5 text-emerald-400" />
+          <h1 className="text-[20px] font-medium tracking-tight text-[#F4F4F5]">
             Profile Vault
           </h1>
-          <p className="mt-1 text-[12px] text-[#8E9299]">
-            Reusable facts auto-fill future forms instantly and learn new fields on approve.
+          <p className="mt-1 text-[13px] text-[#8E9299]">
+            Saved facts auto-fill future forms.
           </p>
         </div>
 
-        <span
-          className={`rounded-full border px-3 py-1 text-[11px] font-medium ${
-            hasSignature
-              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-              : "border-white/[0.08] bg-[#131416] text-[#8E9299]"
-          }`}
-        >
-          {hasSignature ? "Signature Saved" : "No Signature Yet"}
+        <span className="inline-flex items-center gap-1.5 text-[12px] text-[#8E9299]">
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${
+              hasSignature ? "bg-emerald-300/90" : "bg-white/20"
+            }`}
+          />
+          {hasSignature ? "Signature saved" : "No signature"}
         </span>
       </div>
 
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-[#131416] p-3.5">
+      {/* Preferred Language Row */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.06] py-5">
         <div>
-          <p className="text-[13px] font-medium text-[#F5F5F7]">Preferred Language</p>
-          <p className="text-[11px] text-[#8E9299]">
-            Used for explanations, voice replies, and follow-up questions. Forms still fill in English unless you ask otherwise.
+          <p className="text-[13px] font-medium text-[#F4F4F5]">Preferred Language</p>
+          <p className="mt-0.5 text-[12px] text-[#5E626A]">
+            Default for explanations and replies before you speak.
           </p>
         </div>
         <select
           value={preferredLanguage}
           onChange={(e) => void handleLanguageChange(e.target.value)}
-          className="rounded-lg border border-white/[0.10] bg-[#1C1D20] px-3 py-1.5 text-[12px] text-[#F5F5F7] focus:border-white/[0.24] focus:outline-none"
+          className="rounded-full border border-white/[0.1] bg-white/[0.04] px-3.5 py-1.5 text-[12px] text-[#F4F4F5] backdrop-blur-md focus:border-white/[0.22] focus:outline-none"
         >
           {PREFERRED_LANGUAGE_OPTIONS.map((opt) => (
-            <option key={opt.code} value={opt.code}>
+            <option key={opt.code} value={opt.code} className="bg-[#141417] text-[#F4F4F5]">
               {opt.label}
             </option>
           ))}
         </select>
       </div>
 
-      {/* Entries List */}
+      {/* Entries List (Hairline-Divided) */}
       {loading ? (
-        <div className="flex items-center justify-center py-12 text-[#8E9299]">
-          <Loader2 className="h-5 w-5 animate-spin mr-2" />
-          Loading Vault...
+        <div className="flex items-center justify-center py-14 text-[13px] text-[#5E626A]">
+          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+          Loading...
         </div>
       ) : (
-        <div className="mt-5 space-y-2.5">
+        <div>
           {entries.map((entry) => (
             <div
               key={entry.key}
-              className="grid grid-cols-1 gap-2 rounded-xl border border-white/[0.07] bg-[#131416] p-3 sm:grid-cols-12 sm:items-center"
+              className="group grid grid-cols-1 gap-2 border-b border-white/[0.06] py-3 sm:grid-cols-12 sm:items-center transition-colors hover:bg-white/[0.015] -mx-3 px-3 rounded-lg"
             >
               <div className="sm:col-span-4">
                 <input
@@ -191,7 +189,7 @@ export function VaultView() {
                       )
                     )
                   }
-                  className="w-full rounded-lg border border-transparent bg-transparent px-2 py-1 text-[13px] font-medium text-[#F5F5F7] focus:border-white/[0.14] focus:bg-[#1C1D20] focus:outline-none"
+                  className="w-full bg-transparent text-[12.5px] text-[#8E9299] focus:text-[#F4F4F5] focus:outline-none"
                 />
               </div>
               <div className="sm:col-span-7">
@@ -205,18 +203,18 @@ export function VaultView() {
                       )
                     )
                   }
-                  className="w-full rounded-lg border border-white/[0.08] bg-[#1C1D20] px-3 py-1.5 text-[13px] text-[#F5F5F7] focus:border-white/[0.24] focus:outline-none"
+                  className="w-full bg-transparent border-b border-transparent py-0.5 text-[13px] text-[#F4F4F5] focus:border-white/[0.25] focus:outline-none"
                 />
               </div>
               <div className="flex justify-end sm:col-span-1">
                 <button
                   type="button"
                   onClick={() => void handleDelete(entry.key)}
-                  className="rounded-lg p-1.5 text-[#8E9299] transition-colors hover:bg-rose-500/10 hover:text-rose-300"
+                  className="rounded-full p-1.5 text-[#5E626A] opacity-60 transition-all hover:bg-white/[0.05] hover:text-rose-300 group-hover:opacity-100"
                   title="Delete entry"
                   aria-label={`Delete ${entry.label}`}
                 >
-                  <Trash2 className="h-4 w-4" />
+                  <Trash2 className="h-3.5 w-3.5 stroke-[1.6]" />
                 </button>
               </div>
             </div>
@@ -227,44 +225,45 @@ export function VaultView() {
       {/* Add New Fact */}
       <form
         onSubmit={(e) => void handleAddEntry(e)}
-        className="mt-5 grid grid-cols-1 gap-2.5 rounded-xl border border-dashed border-white/[0.12] bg-[#131416] p-3.5 sm:grid-cols-12"
+        className="mt-6 flex flex-wrap items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.03] px-4 py-1.5 backdrop-blur-md"
       >
         <input
           type="text"
-          placeholder="Field label (e.g. Emergency Contact)"
+          placeholder="Label (e.g. Emergency Contact)"
           value={newLabel}
           onChange={(e) => setNewLabel(e.target.value)}
-          className="sm:col-span-4 rounded-lg border border-white/[0.08] bg-[#1C1D20] px-3 py-2 text-[13px] text-[#F5F5F7] placeholder:text-[#6B7078] focus:border-white/[0.24] focus:outline-none"
+          className="flex-1 min-w-[140px] bg-transparent py-1 text-[13px] text-[#F4F4F5] placeholder:text-[#5E626A] focus:outline-none"
         />
+        <span className="hidden sm:inline h-4 w-[1px] bg-white/[0.08]" />
         <input
           type="text"
-          placeholder="Value (e.g. 9876543210)"
+          placeholder="Value"
           value={newValue}
           onChange={(e) => setNewValue(e.target.value)}
-          className="sm:col-span-6 rounded-lg border border-white/[0.08] bg-[#1C1D20] px-3 py-2 text-[13px] text-[#F5F5F7] placeholder:text-[#6B7078] focus:border-white/[0.24] focus:outline-none"
+          className="flex-1 min-w-[140px] bg-transparent py-1 text-[13px] text-[#F4F4F5] placeholder:text-[#5E626A] focus:outline-none"
         />
         <button
           type="submit"
-          className="sm:col-span-2 inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#2A2C30] px-3 py-2 text-[12px] font-medium text-[#F5F5F7] border border-white/[0.08] transition-colors hover:bg-[#34373D]"
+          className="inline-flex items-center gap-1 rounded-full bg-white/[0.08] px-3 py-1 text-[12px] font-medium text-[#F4F4F5] transition-colors hover:bg-white/[0.14]"
         >
-          <Plus className="h-3.5 w-3.5" />
+          <Plus className="h-3 w-3" />
           Add
         </button>
       </form>
 
       {/* Footer Save */}
-      <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] pt-4">
-        <span className="text-[12px] text-[#8E9299]">
-          {statusMsg ?? "Changes are stored locally in SQLite."}
+      <div className="mt-8 flex flex-wrap items-center justify-between gap-3">
+        <span className="text-[12px] text-[#5E626A]">
+          {statusMsg ?? "Stored locally in SQLite."}
         </span>
         <motion.button
           type="button"
-          whileTap={{ scale: 0.98 }}
+          whileTap={{ scale: 0.985 }}
           disabled={saving}
           onClick={() => void handleSaveAll()}
-          className="inline-flex items-center gap-2 rounded-full bg-[#FFFFFF] px-5 py-2 text-[13px] font-semibold text-[#111214] transition-opacity hover:opacity-90 disabled:opacity-50"
+          className="inline-flex items-center gap-2 rounded-full bg-[#F4F4F5] px-5 py-2 text-[13px] font-medium text-[#0E0E10] transition-colors hover:bg-white disabled:opacity-50"
         >
-          {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+          {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           Save Changes
         </motion.button>
       </div>

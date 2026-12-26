@@ -2,14 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import {
-  FileText,
-  PenTool,
-  RefreshCw,
-  Sparkles,
-  Upload,
-  UserRound,
-} from "lucide-react";
+import { RefreshCw, Sparkles, Upload } from "lucide-react";
 import {
   API_BASE_URL,
   ExtractFormResponseSchema,
@@ -25,10 +18,10 @@ import { VaultView } from "./VaultView";
 type NavTab = "forms" | "vault" | "signature";
 type BackendStatus = "checking" | "online" | "offline";
 
-const TABS: { id: NavTab; label: string; icon: typeof FileText }[] = [
-  { id: "forms", label: "Forms", icon: FileText },
-  { id: "vault", label: "Profile Vault", icon: UserRound },
-  { id: "signature", label: "Signature", icon: PenTool },
+const TABS: { id: NavTab; label: string }[] = [
+  { id: "forms", label: "Forms" },
+  { id: "vault", label: "Vault" },
+  { id: "signature", label: "Signature" },
 ];
 
 function extractFilenameFromHeader(header: string | null, fallback: string): string {
@@ -194,24 +187,24 @@ export function AppShell() {
     { label: string; dotClass: string; textClass: string }
   > = {
     checking: {
-      label: "Checking API",
-      dotClass: "bg-amber-400 animate-pulse",
+      label: "Checking",
+      dotClass: "bg-amber-300/80 animate-pulse",
       textClass: "text-[#8E9299]",
     },
     online: {
-      label: "API Online",
-      dotClass: "bg-emerald-400",
-      textClass: "text-emerald-300/90",
+      label: "Online",
+      dotClass: "bg-emerald-400/90",
+      textClass: "text-[#8E9299]",
     },
     offline: {
-      label: "API Offline",
-      dotClass: "bg-rose-400",
-      textClass: "text-rose-300/90",
+      label: "Offline",
+      dotClass: "bg-rose-400/90",
+      textClass: "text-rose-300/80",
     },
   };
 
   return (
-    <div className="min-h-screen flex flex-col">
+    <div className="min-h-screen flex flex-col bg-[#0E0E10]">
       <input
         ref={fileInputRef}
         type="file"
@@ -223,71 +216,68 @@ export function AppShell() {
         }}
       />
 
-      {/* Header */}
-      <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#111214]/80 backdrop-blur-xl">
-        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-4 px-6">
-          <div className="flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.12] bg-[#1C1D20] text-[#F5F5F7]">
-              <Sparkles className="h-4 w-4 text-violet-300" />
-            </div>
-            <div className="flex flex-col leading-tight">
-              <span className="text-[15px] font-semibold tracking-tight text-[#F5F5F7]">
+      {/* Minimal Top Navigation */}
+      <header className="sticky top-0 z-30 h-14 border-b border-white/[0.06] bg-[#0E0E10]/80 backdrop-blur-xl">
+        <div className="flex h-full w-full items-center justify-between gap-4 px-5 sm:px-7">
+          {/* Left: Delicate Logo */}
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Sparkles className="h-4 w-4 shrink-0 text-white/75 stroke-[1.6]" />
+            <div className="flex items-baseline gap-2.5 min-w-0">
+              <span className="text-[14px] font-medium tracking-tight text-[#F4F4F5]">
                 FormSathi
               </span>
-              <span className="text-[11px] text-[#8E9299]">
+              <span className="hidden lg:inline text-[11px] text-[#5E626A] truncate">
                 Phase 1 · PDF &amp; Image Forms
               </span>
             </div>
           </div>
 
+          {/* Center: Quiet Text-Only Tabs */}
           <nav
             aria-label="Workspace navigation"
-            className="hidden md:flex items-center rounded-full border border-white/[0.08] bg-[#1C1D20] p-1"
+            className="flex items-center gap-7"
           >
             {TABS.map((tab) => {
-              const Icon = tab.icon;
               const isActive = activeTab === tab.id;
               return (
                 <button
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`relative flex items-center gap-2 rounded-full px-4 py-1.5 text-[13px] font-medium transition-colors ${
+                  className={`relative py-1.5 text-[13px] font-medium transition-colors ${
                     isActive
-                      ? "text-[#F5F5F7]"
-                      : "text-[#8E9299] hover:text-[#F5F5F7]"
+                      ? "text-[#F4F4F5]"
+                      : "text-[#8E9299] hover:text-[#F4F4F5]/90"
                   }`}
                 >
+                  <span>{tab.label}</span>
                   {isActive && (
                     <motion.span
-                      layoutId="active-nav-pill"
-                      transition={{ type: "spring", stiffness: 420, damping: 32 }}
-                      className="absolute inset-0 rounded-full bg-[#2A2C30] border border-white/[0.08]"
+                      layoutId="active-nav-dot"
+                      transition={{ type: "spring", stiffness: 460, damping: 36 }}
+                      className="absolute left-1/2 -bottom-0.5 h-[3px] w-[3px] -translate-x-1/2 rounded-full bg-[#F4F4F5]"
                     />
                   )}
-                  <Icon className="relative z-10 h-3.5 w-3.5" />
-                  <span className="relative z-10">{tab.label}</span>
                 </button>
               );
             })}
           </nav>
 
-          <div className="flex items-center gap-3">
+          {/* Right: Quiet Status Dot + Frosted Glass Upload */}
+          <div className="flex items-center gap-4">
             <button
               type="button"
               onClick={() => void checkBackendHealth()}
               title={`Check ${API_BASE_URL}/health`}
-              className="flex items-center gap-2 rounded-full border border-white/[0.08] bg-[#1C1D20] px-3 py-1.5 text-[12px] transition-colors hover:border-white/[0.16] active:scale-[0.98]"
+              className="group flex items-center gap-1.5 text-[12px] transition-opacity hover:opacity-100 opacity-85"
             >
-              <span className={`h-2 w-2 rounded-full ${statusMeta[backendStatus].dotClass}`} />
+              <span className={`h-1.5 w-1.5 rounded-full ${statusMeta[backendStatus].dotClass}`} />
               <span className={`hidden sm:inline ${statusMeta[backendStatus].textClass}`}>
                 {statusMeta[backendStatus].label}
               </span>
-              <RefreshCw
-                className={`h-3 w-3 text-[#8E9299] ${
-                  backendStatus === "checking" ? "animate-spin" : ""
-                }`}
-              />
+              {backendStatus === "checking" && (
+                <RefreshCw className="h-3 w-3 animate-spin text-[#5E626A]" />
+              )}
             </button>
 
             <motion.button
@@ -295,23 +285,23 @@ export function AppShell() {
               whileTap={{ scale: 0.98 }}
               disabled={isUploading}
               onClick={() => fileInputRef.current?.click()}
-              className="flex items-center gap-2 rounded-full bg-[#FFFFFF] px-4 py-1.5 text-[13px] font-semibold text-[#111214] shadow-sm transition-opacity hover:opacity-90 disabled:opacity-50"
+              className="flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.06] px-3.5 py-1.5 text-[12px] font-medium text-[#F4F4F5] backdrop-blur-md transition-colors hover:bg-white/[0.12] disabled:opacity-50"
             >
-              <Upload className="h-3.5 w-3.5" />
+              <Upload className="h-3.5 w-3.5 stroke-[1.75]" />
               <span>{isUploading ? "Extracting..." : "Upload Form"}</span>
             </motion.button>
           </div>
         </div>
       </header>
 
-      {/* Main Workspace — keep Forms mounted so AI replies & explanations persist across tabs */}
-      <main className="mx-auto w-full max-w-7xl flex-1 px-6 py-6">
+      {/* Seamless Edge-to-Edge Split Workspace — keep Forms mounted across tab switches */}
+      <main className="flex-1 flex flex-col">
         <div
-          className={`grid grid-cols-1 gap-6 lg:grid-cols-12 items-start ${
+          className={`flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-[calc(100vh-3.5rem)] ${
             activeTab === "forms" ? "" : "hidden"
           }`}
         >
-          <div className="lg:col-span-7">
+          <div className="lg:col-span-7 border-b lg:border-b-0 lg:border-r border-white/[0.06] flex flex-col">
             <DocumentViewer
               form={form}
               activePage={activePage}
@@ -327,7 +317,7 @@ export function AppShell() {
               onOpenPicker={() => fileInputRef.current?.click()}
             />
           </div>
-          <div className="lg:col-span-5">
+          <div className="lg:col-span-5 flex flex-col lg:h-[calc(100vh-3.5rem)]">
             <ReviewPanel
               form={form}
               hasSignature={hasSignature}
@@ -348,20 +338,22 @@ export function AppShell() {
           {activeTab === "vault" ? (
             <motion.div
               key="vault"
-              initial={{ opacity: 0, y: 8 }}
+              initial={{ opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+              className="w-full flex-1 px-6 py-10"
             >
               <VaultView />
             </motion.div>
           ) : activeTab === "signature" ? (
             <motion.div
               key="signature"
-              initial={{ opacity: 0, y: 8 }}
+              initial={{ opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+              className="w-full flex-1 px-6 py-10"
             >
               <SignaturePadView
                 hasSignature={hasSignature}

@@ -3,14 +3,14 @@
 import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import {
-  BookmarkPlus,
+  ArrowUp,
+  Bookmark,
   Check,
   Download,
   HelpCircle,
   Loader2,
   Mic,
   PenTool,
-  Send,
   Square,
   Volume2,
   VolumeX,
@@ -38,23 +38,11 @@ interface ReviewPanelProps {
   errorMessage: string | null;
 }
 
-const SOURCE_BADGE: Record<FieldSource, { label: string; className: string }> = {
-  vault: {
-    label: "Vault",
-    className: "bg-emerald-500/15 text-emerald-300 border-emerald-500/25",
-  },
-  voice: {
-    label: "Voice",
-    className: "bg-violet-500/15 text-violet-300 border-violet-500/25",
-  },
-  manual: {
-    label: "Manual",
-    className: "bg-sky-500/15 text-sky-300 border-sky-500/25",
-  },
-  missing: {
-    label: "Missing",
-    className: "bg-amber-500/15 text-amber-300 border-amber-500/25",
-  },
+const SOURCE_META: Record<FieldSource, { label: string; dot: string }> = {
+  vault: { label: "Vault", dot: "bg-emerald-300/90" },
+  voice: { label: "Voice", dot: "bg-violet-300/90" },
+  manual: { label: "Manual", dot: "bg-sky-300/90" },
+  missing: { label: "Missing", dot: "bg-amber-200/80" },
 };
 
 function isFieldFilled(field: FormField): boolean {
@@ -165,7 +153,7 @@ export function ReviewPanel({
       recorder.start();
       setIsRecording(true);
     } catch {
-      setVoiceError("Mic access blocked. You can use the quick-text box below.");
+      setVoiceError("Mic access blocked — type in the box below instead.");
     }
   }
 
@@ -277,34 +265,34 @@ export function ReviewPanel({
 
   if (!form) {
     return (
-      <aside className="flex flex-col gap-4 rounded-2xl border border-white/[0.08] bg-[#1C1D20] p-6">
+      <aside className="flex flex-1 flex-col justify-between px-8 py-8">
         <div>
-          <h2 className="text-[15px] font-semibold text-[#F5F5F7]">
-            HITL Review &amp; Triage
+          <h2 className="text-[16px] font-medium tracking-tight text-[#F4F4F5]">
+            Review &amp; Voice
           </h2>
-          <p className="mt-1 text-[12px] leading-relaxed text-[#8E9299]">
-            Upload a PDF or image form on the left to auto-fill from your Profile Vault,
-            speak multiple details in Ramble Mode, and review every bounding box before download.
+          <p className="mt-2 max-w-sm text-[13px] leading-relaxed text-[#8E9299]">
+            Upload a PDF or image form on the left. Known details auto-fill from your
+            Vault, and you can dictate everything else in one voice note.
           </p>
-        </div>
 
-        <div className="rounded-xl border border-white/[0.06] bg-[#131416] p-4 text-[12px] text-[#8E9299]">
-          <p className="font-medium text-[#F5F5F7]">Try the sample AcroForm PDF</p>
-          <p className="mt-1">
-            Upload{" "}
-            <code className="rounded bg-[#1C1D20] px-1.5 py-0.5 font-mono text-[11px] text-[#F5F5F7]">
-              backend/tmp/sample_hostel_leave.pdf
-            </code>{" "}
-            to test Vault auto-fill, Ramble Mode, and PDF download.
-          </p>
+          <div className="mt-8 border-t border-white/[0.06] pt-5 text-[12px] text-[#5E626A]">
+            <p className="text-[#8E9299]">Quick test</p>
+            <p className="mt-1 leading-relaxed">
+              Select{" "}
+              <code className="rounded bg-white/[0.05] px-1.5 py-0.5 font-mono text-[11px] text-[#F4F4F5]/80">
+                backend/tmp/sample_hostel_leave.pdf
+              </code>{" "}
+              to preview extraction, bounding boxes, and PDF download.
+            </p>
+          </div>
         </div>
 
         <button
           type="button"
           disabled
-          className="mt-auto w-full rounded-full bg-[#FFFFFF] px-4 py-2.5 text-[13px] font-semibold text-[#111214] opacity-35 cursor-not-allowed"
+          className="mt-10 w-full rounded-full bg-[#F4F4F5] py-2.5 text-[13px] font-medium text-[#0E0E10] opacity-25 cursor-not-allowed"
         >
-          Approve &amp; Download Filled Form
+          Approve &amp; Download PDF
         </button>
       </aside>
     );
@@ -312,150 +300,41 @@ export function ReviewPanel({
 
   const total = form.fields.length;
   const filledCount = form.fields.filter(isFieldFilled).length;
-  const needsReviewCount = form.fields.filter(
-    (f) => isFieldFilled(f) && f.confidence < 0.75
-  ).length;
-  const missingCount = total - filledCount;
   const filledPct = total > 0 ? (filledCount / total) * 100 : 0;
-  const reviewPct = total > 0 ? (needsReviewCount / total) * 100 : 0;
 
   const selectedVaultIds = Object.entries(saveToVaultMap)
     .filter(([, checked]) => checked)
     .map(([id]) => id);
 
   return (
-    <aside className="flex max-h-[84vh] flex-col rounded-2xl border border-white/[0.08] bg-[#1C1D20] p-5">
-      {/* Voice / One-Shot Ramble Mode Card */}
-      <div className="mb-4 rounded-xl border border-white/[0.08] bg-[#131416] p-3.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                isRecording
-                  ? "bg-amber-400 animate-ping"
-                  : isProcessingVoice
-                  ? "bg-violet-400 animate-pulse"
-                  : "bg-violet-400/70"
-              }`}
-            />
-            <span className="text-[12px] font-semibold text-[#F5F5F7]">
-              Ramble Mode
-            </span>
-            {detectedLang && (
-              <span className="rounded-full border border-violet-500/30 bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-300">
-                {detectedLang}
-              </span>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setIsMuted((m) => !m)}
-            className="rounded-full p-1 text-[#8E9299] transition-colors hover:bg-white/[0.06] hover:text-[#F5F5F7]"
-            title={isMuted ? "Unmute Bulbul TTS" : "Mute Bulbul TTS"}
-            aria-label="Toggle TTS mute"
-          >
-            {isMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
-          </button>
-        </div>
-
-        <div className="mt-2.5 flex items-center gap-2">
-          <motion.button
-            type="button"
-            whileTap={{ scale: 0.96 }}
-            disabled={isProcessingVoice}
-            onClick={() => void handleToggleRecording()}
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-medium transition-colors ${
-              isRecording
-                ? "bg-amber-400 text-[#111214]"
-                : "bg-violet-500/20 text-violet-200 border border-violet-400/30 hover:bg-violet-500/30"
-            }`}
-          >
-            {isProcessingVoice ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : isRecording ? (
-              <Square className="h-3 w-3 fill-current" />
-            ) : (
-              <Mic className="h-3.5 w-3.5" />
-            )}
-            <span>{isRecording ? "Stop" : "Speak"}</span>
-          </motion.button>
-
-          <form onSubmit={handleQuickTextSubmit} className="flex flex-1 items-center gap-1.5">
-            <input
-              type="text"
-              value={quickText}
-              onChange={(e) => setQuickText(e.target.value)}
-              placeholder="Or type Hinglish / English note..."
-              className="w-full rounded-full border border-white/[0.08] bg-[#1C1D20] px-3 py-1.5 text-[12px] text-[#F5F5F7] placeholder:text-[#6B7078] focus:border-white/[0.24] focus:outline-none"
-            />
-            <button
-              type="submit"
-              disabled={!quickText.trim() || isProcessingVoice}
-              className="rounded-full bg-[#2A2C30] p-1.5 text-[#F5F5F7] border border-white/[0.08] transition-opacity hover:opacity-90 disabled:opacity-40"
-              aria-label="Send transcript"
-            >
-              <Send className="h-3.5 w-3.5" />
-            </button>
-          </form>
-        </div>
-
-        {voiceError && <p className="mt-2 text-[11px] text-amber-300">{voiceError}</p>}
-
-        {transcript && (
-          <p className="mt-2 text-[11px] text-[#8E9299]">
-            <span className="text-[#F5F5F7]/80 font-medium">Heard:</span> {transcript}
-          </p>
-        )}
-        {agentReply && (
-          <p className="mt-1 rounded-lg bg-violet-500/10 border border-violet-500/20 px-2.5 py-1.5 text-[11px] text-violet-200">
-            {agentReply}
-          </p>
-        )}
-      </div>
-
-      {/* Triage Progress Header */}
-      <div className="pb-3.5 border-b border-white/[0.08]">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-[14px] font-semibold text-[#F5F5F7]">
-            HITL Review &amp; Triage
+    <aside className="flex flex-1 flex-col min-h-0">
+      {/* Top Editorial Header + Whisper-Thin 2px Progress Bar */}
+      <div className="px-7 pt-6 pb-4">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="truncate text-[16px] font-medium tracking-tight text-[#F4F4F5]">
+            {form.title}
           </h2>
-          <span className="text-[12px] font-medium text-[#F5F5F7]">
-            {filledCount}/{total} filled
+          <span className="shrink-0 rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-0.5 text-[11px] tabular-nums text-[#8E9299]">
+            {filledCount} of {total} ready
           </span>
         </div>
 
-        <p className="mt-1 text-[11px] text-[#8E9299]">
-          <span className="text-emerald-300/90">{filledCount}/{total} filled</span>
-          {" • "}
-          <span className="text-violet-300/90">{needsReviewCount} needs review</span>
-          {" • "}
-          <span className="text-amber-300/90">{missingCount} missing</span>
-        </p>
-
-        <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[#131416] flex">
-          <div
-            className="h-full bg-emerald-400 transition-all duration-300"
-            style={{ width: `${Math.max(0, filledPct - reviewPct)}%` }}
-          />
-          <div
-            className="h-full bg-violet-400 transition-all duration-300"
-            style={{ width: `${reviewPct}%` }}
+        <div className="mt-3.5 h-[2px] w-full overflow-hidden rounded-full bg-white/[0.08]">
+          <motion.div
+            className="h-full rounded-full bg-[#7FB098]"
+            initial={false}
+            animate={{ width: `${filledPct}%` }}
+            transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
           />
         </div>
       </div>
 
-      {/* Scrollable Field Rows */}
-      <div className="my-3.5 flex-1 space-y-2.5 overflow-y-auto pr-1">
+      {/* Unboxed Inline Editorial Field Rows */}
+      <div className="flex-1 overflow-y-auto px-7">
         {form.fields.map((field) => {
-          const badge = SOURCE_BADGE[field.source];
+          const meta = SOURCE_META[field.source];
           const isActive = hoveredFieldId === field.id || focusedFieldId === field.id;
           const isFilled = isFieldFilled(field);
-          const confColor = !isFilled
-            ? "bg-amber-400"
-            : field.confidence >= 0.75
-            ? "bg-emerald-400"
-            : "bg-violet-400";
 
           return (
             <div
@@ -465,61 +344,137 @@ export function ReviewPanel({
               }}
               onMouseEnter={() => onHoverField(field.id)}
               onMouseLeave={() => onHoverField(null)}
-              className={`rounded-xl border p-3 transition-colors ${
-                isActive
-                  ? "border-white/[0.24] bg-[#22242A]"
-                  : "border-white/[0.07] bg-[#131416] hover:border-white/[0.14]"
+              className={`border-b border-white/[0.06] py-3.5 transition-colors ${
+                isActive ? "bg-white/[0.03] -mx-3 px-3 rounded-lg border-b-transparent" : "hover:bg-white/[0.02] -mx-3 px-3 rounded-lg"
               }`}
             >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate text-[13px] font-medium text-[#F5F5F7]">
+              {/* Main Horizontal Row: Label | Inline Input | Status */}
+              <div className="grid grid-cols-12 items-center gap-3">
+                {/* Left: Label + ? */}
+                <div className="col-span-4 flex min-w-0 items-center gap-1.5">
+                  <span className="truncate text-[12px] text-[#8E9299]">
                     {field.label}
                   </span>
                   {field.required && (
-                    <span className="text-[11px] text-rose-400" title="Required">
+                    <span className="text-[10px] text-amber-200/70" title="Required">
                       *
                     </span>
                   )}
                   <button
                     type="button"
                     onClick={() => void handleExplainField(field.id)}
-                    className="rounded-full p-0.5 text-[#8E9299] transition-colors hover:bg-white/[0.06] hover:text-[#F5F5F7]"
-                    title="Explain this field in Hinglish"
+                    className="shrink-0 text-white/35 transition-colors hover:text-white/75"
+                    title="Explain this field"
                     aria-label={`Explain ${field.label}`}
                   >
-                    <HelpCircle className="h-3.5 w-3.5" />
+                    <HelpCircle className="h-3.5 w-3.5 stroke-[1.6]" />
                   </button>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2">
+                {/* Middle: Borderless Inline Input */}
+                <div className="col-span-6 min-w-0">
+                  {field.type === "checkbox" ? (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateField(field.id, field.value !== true)}
+                      className="inline-flex items-center gap-2 text-[13px] text-[#F4F4F5] transition-opacity hover:opacity-85"
+                    >
+                      <span
+                        className={`flex h-4 w-4 items-center justify-center rounded border transition-colors ${
+                          field.value === true
+                            ? "border-emerald-300/70 bg-emerald-300/20 text-emerald-200"
+                            : "border-white/[0.18] bg-transparent"
+                        }`}
+                      >
+                        {field.value === true && <Check className="h-2.5 w-2.5 stroke-[2.5]" />}
+                      </span>
+                      <span className={field.value === true ? "text-[#F4F4F5]" : "text-[#5E626A] italic"}>
+                        {field.value === true ? "Confirmed" : "Not checked"}
+                      </span>
+                    </button>
+                  ) : field.type === "radio" && field.options.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {field.options.map((opt) => {
+                        const selected = String(field.value ?? "") === opt;
+                        return (
+                          <button
+                            key={opt}
+                            type="button"
+                            onClick={() => onUpdateField(field.id, opt)}
+                            className={`rounded-full px-2.5 py-0.5 text-[11px] transition-colors ${
+                              selected
+                                ? "bg-white/[0.14] text-[#F4F4F5] border border-white/[0.2]"
+                                : "text-[#5E626A] border border-white/[0.06] hover:text-[#F4F4F5] hover:border-white/[0.14]"
+                            }`}
+                          >
+                            {opt}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : field.type === "signature" ? (
+                    hasSignature ||
+                    (typeof field.value === "string" && field.value.startsWith("data:image/")) ? (
+                      <div className="flex items-center gap-2.5">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={`${API_BASE_URL}/api/vault/signature`}
+                          alt="Saved signature"
+                          className="h-6 rounded bg-white/95 px-2 py-0.5 object-contain"
+                        />
+                        <span className="text-[11px] text-[#5E626A]">Ready to stamp</span>
+                      </div>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 text-[12px] italic text-[#5E626A]">
+                        <PenTool className="h-3 w-3" />
+                        Draw in Signature tab
+                      </span>
+                    )
+                  ) : (
+                    <input
+                      ref={(el) => {
+                        inputRefs.current[field.id] = el;
+                      }}
+                      type="text"
+                      inputMode={field.type === "number" ? "tel" : "text"}
+                      value={field.value === null ? "" : String(field.value)}
+                      placeholder={field.type === "date" ? "DD/MM/YYYY" : "Empty"}
+                      onFocus={() => onFocusField(field.id)}
+                      onBlur={() => {
+                        if (focusedFieldId === field.id) onFocusField(null);
+                      }}
+                      onChange={(e) => onUpdateField(field.id, e.target.value)}
+                      className="w-full bg-transparent border-b border-transparent py-0.5 text-[13px] text-[#F4F4F5] placeholder:italic placeholder:text-[#5E626A] focus:border-white/[0.28] focus:outline-none transition-colors"
+                    />
+                  )}
+                </div>
+
+                {/* Right: 5px Dot + 1-Word Status */}
+                <div className="col-span-2 flex items-center justify-end gap-1.5">
                   <span
-                    className={`h-1.5 w-1.5 rounded-full ${confColor}`}
+                    className={`h-[5px] w-[5px] rounded-full shrink-0 ${meta.dot}`}
                     title={`Confidence: ${Math.round(field.confidence * 100)}%`}
                   />
-                  <span
-                    className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${badge.className}`}
-                  >
-                    {badge.label}
-                  </span>
+                  <span className="text-[11px] text-[#5E626A]">{meta.label}</span>
                 </div>
               </div>
 
+              {/* Calm Inline ? Explanation Note */}
               {openHintId === field.id && (
-                <div className="mt-2 rounded-lg border border-white/[0.06] bg-[#1C1D20] px-2.5 py-2 text-[11px] leading-relaxed text-[#C9CCD1]">
+                <div className="mt-2.5 ml-1 border-l border-white/[0.12] pl-3 text-[12px] leading-relaxed text-[#8E9299]">
                   {explainingId === field.id ? (
-                    <span className="inline-flex items-center gap-1.5 text-[#8E9299]">
+                    <span className="inline-flex items-center gap-1.5 text-[#5E626A]">
                       <Loader2 className="h-3 w-3 animate-spin" />
-                      Explaining...
+                      Thinking...
                     </span>
                   ) : (
-                    <>
+                    <div className="space-y-1.5">
                       <p>{explanations[field.id] ?? field.explanation ?? "No explanation available."}</p>
                       <button
                         type="button"
                         disabled={loadingAudioId === field.id}
                         onClick={() => void handleListenExplanation(field.id)}
-                        className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-violet-500/30 bg-violet-500/15 px-2.5 py-0.5 text-[10px] font-medium text-violet-200 transition-colors hover:bg-violet-500/25 disabled:opacity-70"
+                        className="inline-flex items-center gap-1.5 text-[11px] text-[#8E9299] transition-colors hover:text-[#F4F4F5] disabled:opacity-60"
                       >
                         {loadingAudioId === field.id ? (
                           <>
@@ -528,157 +483,151 @@ export function ReviewPanel({
                           </>
                         ) : listeningId === field.id ? (
                           <>
-                            <Square className="h-2.5 w-2.5 fill-current" />
-                            <span>Stop Audio</span>
+                            <Square className="h-2.5 w-2.5 fill-current text-violet-300" />
+                            <span className="text-violet-200">Stop</span>
                           </>
                         ) : (
                           <>
-                            <Volume2 className="h-3 w-3" />
+                            <Volume2 className="h-3 w-3 stroke-[1.6]" />
                             <span>Listen</span>
                           </>
                         )}
                       </button>
-                    </>
+                    </div>
                   )}
                 </div>
               )}
 
-              <div className="mt-2">
-                {field.type === "checkbox" ? (
-                  <button
-                    type="button"
-                    onClick={() => onUpdateField(field.id, field.value !== true)}
-                    className={`flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-[12px] transition-colors ${
-                      field.value === true
-                        ? "border-emerald-500/40 bg-emerald-500/10 text-[#F5F5F7]"
-                        : "border-white/[0.08] bg-[#1C1D20] text-[#8E9299] hover:border-white/[0.16]"
-                    }`}
-                  >
-                    <span
-                      className={`flex h-4 w-4 items-center justify-center rounded border ${
-                        field.value === true
-                          ? "border-emerald-400 bg-emerald-400 text-[#052e16]"
-                          : "border-white/25"
+              {/* Subtle Save to Vault Link */}
+              {field.type !== "signature" && isFilled && (
+                <div className="mt-1.5 grid grid-cols-12">
+                  <div className="col-start-5 col-span-8">
+                    <button
+                      type="button"
+                      disabled={savingVaultId === field.id}
+                      onClick={() => void handleToggleSaveToVault(field)}
+                      className={`inline-flex items-center gap-1 text-[10.5px] transition-colors disabled:opacity-50 ${
+                        saveToVaultMap[field.id]
+                          ? "text-emerald-300/85"
+                          : "text-[#5E626A] hover:text-[#8E9299]"
                       }`}
                     >
-                      {field.value === true && <Check className="h-3 w-3 stroke-[3]" />}
-                    </span>
-                    <span>{field.value === true ? "Checked" : "Unchecked"}</span>
-                  </button>
-                ) : field.type === "radio" && field.options.length > 0 ? (
-                  <div className="flex flex-wrap gap-1.5">
-                    {field.options.map((opt) => {
-                      const selected = String(field.value ?? "") === opt;
-                      return (
-                        <button
-                          key={opt}
-                          type="button"
-                          onClick={() => onUpdateField(field.id, opt)}
-                          className={`rounded-full border px-3 py-1 text-[12px] font-medium transition-colors ${
-                            selected
-                              ? "border-white/30 bg-[#FFFFFF] text-[#111214]"
-                              : "border-white/[0.10] bg-[#1C1D20] text-[#8E9299] hover:text-[#F5F5F7]"
-                          }`}
-                        >
-                          {opt}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : field.type === "signature" ? (
-                  <div className="rounded-lg border border-dashed border-white/[0.12] bg-[#1C1D20] px-3 py-2">
-                    {hasSignature || (typeof field.value === "string" && field.value.startsWith("data:image/")) ? (
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[12px] text-emerald-300">Vault signature ready to stamp</span>
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img
-                          src={`${API_BASE_URL}/api/vault/signature`}
-                          alt="Saved signature"
-                          className="h-8 rounded bg-white px-2 py-0.5 object-contain"
-                        />
-                      </div>
-                    ) : (
-                      <span className="flex items-center gap-2 text-[12px] text-[#8E9299]">
-                        <PenTool className="h-3.5 w-3.5 text-violet-300" />
-                        Draw &amp; save in the Signature tab
+                      {savingVaultId === field.id ? (
+                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                      ) : (
+                        <Bookmark className={`h-2.5 w-2.5 ${saveToVaultMap[field.id] ? "fill-current" : ""}`} />
+                      )}
+                      <span>
+                        {saveToVaultMap[field.id] ? "Saved to Vault" : "Save to Vault"}
                       </span>
-                    )}
+                    </button>
                   </div>
-                ) : (
-                  <input
-                    ref={(el) => {
-                      inputRefs.current[field.id] = el;
-                    }}
-                    type="text"
-                    inputMode={field.type === "number" ? "tel" : "text"}
-                    value={field.value === null ? "" : String(field.value)}
-                    placeholder={
-                      field.type === "date"
-                        ? "DD/MM/YYYY"
-                        : `Enter ${field.label.toLowerCase()}`
-                    }
-                    onFocus={() => onFocusField(field.id)}
-                    onBlur={() => {
-                      if (focusedFieldId === field.id) onFocusField(null);
-                    }}
-                    onChange={(e) => onUpdateField(field.id, e.target.value)}
-                    className="w-full rounded-lg border border-white/[0.08] bg-[#1C1D20] px-3 py-2 text-[13px] text-[#F5F5F7] placeholder:text-[#6B7078] focus:border-white/[0.28] focus:outline-none"
-                  />
-                )}
-              </div>
-
-              {field.type !== "signature" && isFilled && (
-                <button
-                  type="button"
-                  disabled={savingVaultId === field.id}
-                  onClick={() => void handleToggleSaveToVault(field)}
-                  className={`mt-2 inline-flex items-center gap-1.5 text-[11px] transition-colors disabled:opacity-50 ${
-                    saveToVaultMap[field.id]
-                      ? "text-emerald-300"
-                      : "text-[#8E9299] hover:text-[#F5F5F7]"
-                  }`}
-                >
-                  {savingVaultId === field.id ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                  ) : (
-                    <BookmarkPlus className="h-3 w-3" />
-                  )}
-                  <span>
-                    {saveToVaultMap[field.id]
-                      ? "Saved to Profile Vault ✓"
-                      : "Save to Profile Vault for future forms?"}
-                  </span>
-                </button>
+                </div>
               )}
             </div>
           );
         })}
       </div>
 
-      {/* Footer Action */}
-      <div className="border-t border-white/[0.08] pt-3.5">
-        {errorMessage && (
-          <p className="mb-3 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-[12px] text-rose-300">
-            {errorMessage}
-          </p>
+      {/* Floating Bottom Command Bar (Ramble Mode) + Primary CTA */}
+      <div className="border-t border-white/[0.06] bg-[#0E0E10]/90 backdrop-blur-xl px-7 pt-3.5 pb-5 space-y-3">
+        {/* Quiet Reply / Transcript Echo */}
+        {(voiceError || agentReply || transcript) && (
+          <div className="space-y-1 text-[11.5px] leading-relaxed">
+            {voiceError && <p className="text-amber-200/85">{voiceError}</p>}
+            {transcript && (
+              <p className="text-[#5E626A] truncate">
+                <span className="text-[#8E9299]">You:</span> {transcript}
+              </p>
+            )}
+            {agentReply && (
+              <p className="flex items-start gap-2 text-[#C4C7CE]">
+                <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-violet-300/80" />
+                <span className="flex-1">{agentReply}</span>
+                {detectedLang && (
+                  <span className="shrink-0 text-[10px] text-[#5E626A]">{detectedLang}</span>
+                )}
+              </p>
+            )}
+          </div>
         )}
 
+        {/* Frosted Glass Command Pill */}
+        <form
+          onSubmit={handleQuickTextSubmit}
+          className="flex items-center gap-2 rounded-full border border-white/[0.09] bg-white/[0.04] p-1.5 backdrop-blur-md transition-colors focus-within:border-white/[0.18]"
+        >
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.94 }}
+            disabled={isProcessingVoice}
+            onClick={() => void handleToggleRecording()}
+            title={isRecording ? "Stop recording" : "Speak in Ramble Mode"}
+            aria-label={isRecording ? "Stop recording" : "Start voice recording"}
+            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-all ${
+              isRecording
+                ? "bg-violet-400/90 text-[#0E0E10] shadow-[0_0_20px_rgba(167,139,250,0.65)] animate-pulse"
+                : "bg-violet-400/15 text-violet-200 shadow-[0_0_14px_rgba(139,92,246,0.22)] hover:bg-violet-400/25"
+            }`}
+          >
+            {isProcessingVoice ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : isRecording ? (
+              <Square className="h-3 w-3 fill-current" />
+            ) : (
+              <Mic className="h-3.5 w-3.5 stroke-[1.75]" />
+            )}
+          </motion.button>
+
+          <input
+            type="text"
+            value={quickText}
+            onChange={(e) => setQuickText(e.target.value)}
+            placeholder="Speak in Hinglish or type..."
+            className="flex-1 bg-transparent px-1 text-[13px] text-[#F4F4F5] placeholder:text-[#5E626A] focus:outline-none"
+          />
+
+          <button
+            type="button"
+            onClick={() => setIsMuted((m) => !m)}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[#5E626A] transition-colors hover:bg-white/[0.06] hover:text-[#F4F4F5]"
+            title={isMuted ? "Unmute TTS" : "Mute TTS"}
+            aria-label="Toggle TTS mute"
+          >
+            {isMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+          </button>
+
+          <button
+            type="submit"
+            disabled={!quickText.trim() || isProcessingVoice}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/[0.08] text-[#F4F4F5] transition-colors hover:bg-white/[0.16] disabled:opacity-25"
+            aria-label="Send transcript"
+          >
+            <ArrowUp className="h-3.5 w-3.5 stroke-[2]" />
+          </button>
+        </form>
+
+        {errorMessage && (
+          <p className="text-[12px] text-rose-300/90">{errorMessage}</p>
+        )}
+
+        {/* Primary Action Button */}
         <motion.button
           type="button"
-          whileTap={{ scale: 0.98 }}
+          whileTap={{ scale: 0.985 }}
           disabled={isApproving}
           onClick={() => onApprove(selectedVaultIds)}
-          className="flex w-full items-center justify-center gap-2 rounded-full bg-[#FFFFFF] px-4 py-2.5 text-[13px] font-semibold text-[#111214] shadow-sm transition-opacity hover:opacity-90 disabled:opacity-50"
+          className="flex w-full items-center justify-center gap-2 rounded-full bg-[#F4F4F5] py-2.5 text-[13px] font-medium text-[#0E0E10] transition-colors hover:bg-white disabled:opacity-50"
         >
           {isApproving ? (
             <>
               <Loader2 className="h-4 w-4 animate-spin" />
-              <span>Generating Filled Form...</span>
+              <span>Generating PDF...</span>
             </>
           ) : (
             <>
-              <Download className="h-4 w-4" />
-              <span>Approve &amp; Download Filled Form</span>
+              <Download className="h-3.5 w-3.5 stroke-[1.9]" />
+              <span>Approve &amp; Download PDF</span>
             </>
           )}
         </motion.button>
