@@ -51,8 +51,16 @@ export const CanonicalFormSchema = z.object({
   fields: z.array(FormFieldSchema).default([]),
 });
 
+export const ExtractFormResponseSchema = z.object({
+  form_id: z.string().min(1),
+  schema_data: CanonicalFormSchema,
+  preview_url: z.string().min(1),
+});
+
+export type FieldSource = z.infer<typeof FieldSourceSchema>;
 export type FormField = z.infer<typeof FormFieldSchema>;
 export type CanonicalForm = z.infer<typeof CanonicalFormSchema>;
+export type ExtractFormResponse = z.infer<typeof ExtractFormResponseSchema>;
 
 export const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") ?? "http://localhost:8000";

@@ -1,18 +1,23 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { motion, AnimatePresence } from "framer-motion";
+import { useEffect, useRef, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
 import {
   FileText,
-  Mic,
   PenTool,
   RefreshCw,
-  ShieldCheck,
   Sparkles,
   Upload,
   UserRound,
 } from "lucide-react";
-import { API_BASE_URL, HealthResponseSchema } from "@/lib/schemas";
+import {
+  API_BASE_URL,
+  ExtractFormResponseSchema,
+  HealthResponseSchema,
+  type CanonicalForm,
+} from "@/lib/schemas";
+import { DocumentViewer } from "./DocumentViewer";
+import { ReviewPanel } from "./ReviewPanel";
 
 type NavTab = "forms" | "vault" | "signature";
 type BackendStatus = "checking" | "online" | "offline";
@@ -23,10 +28,26 @@ const TABS: { id: NavTab; label: string; icon: typeof FileText }[] = [
   { id: "signature", label: "Signature", icon: PenTool },
 ];
 
+function extractFilenameFromHeader(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const match = header.match(/filename="?([^";]+)"?/i);
+  return match?.[1] ?? fallback;
+}
+
 export function AppShell() {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [activeTab, setActiveTab] = useState<NavTab>("forms");
   const [backendStatus, setBackendStatus] = useState<BackendStatus>("checking");
-  const [lastChecked, setLastChecked] = useState<string | null>(null);
+
+  const [form, setForm] = useState<CanonicalForm | null>(null);
+  const [activePage, setActivePage] = useState(1);
+  const [hoveredFieldId, setHoveredFieldId] = useState<string | null>(null);
+  const [focusedFieldId, setFocusedFieldId] = useState<string | null>(null);
+
+  const [isUploading, setIsUploading] = useState(false);
+  const [isApproving, setIsApproving] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   async function checkBackendHealth() {
     setBackendStatus("checking");
@@ -41,21 +62,111 @@ export function AppShell() {
       }
       const data: unknown = await res.json();
       const parsed = HealthResponseSchema.safeParse(data);
-      if (parsed.success && parsed.data.status === "ok") {
-        setBackendStatus("online");
-      } else {
-        setBackendStatus("offline");
-      }
+      setBackendStatus(parsed.success && parsed.data.status === "ok" ? "online" : "offline");
     } catch {
       setBackendStatus("offline");
-    } finally {
-      setLastChecked(new Date().toLocaleTimeString());
     }
   }
 
   useEffect(() => {
     void checkBackendHealth();
   }, []);
+
+  async function handleFileUpload(file: File) {
+    setErrorMessage(null);
+    setIsUploading(true);
+    setActiveTab("forms");
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+
+      const res = await fetch(`${API_BASE_URL}/api/forms/extract`, {
+        method: "POST",
+        body: formData,
+      });
+
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({ detail: "Upload failed." }));
+        throw new Error(typeof body.detail === "string" ? body.detail : "Upload failed.");
+      }
+
+      const data: unknown = await res.json();
+      const parsed = ExtractFormResponseSchema.safeParse(data);
+      if (!parsed.success) {
+        throw new Error("Server returned an unexpected schema format.");
+      }
+
+      setForm(parsed.data.schema_data);
+      setActivePage(1);
+      setHoveredFieldId(null);
+      setFocusedFieldId(null);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Failed to extract form.");
+    } finally {
+      setIsUploading(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+    }
+  }
+
+  function handleUpdateField(fieldId: string, value: string | boolean | null) {
+    setForm((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        fields: prev.fields.map((field) => {
+          if (field.id !== fieldId) return field;
+          const isEmpty =
+            field.type === "checkbox"
+              ? value !== true
+              : value === null || String(value).trim() === "";
+          return {
+            ...field,
+            value: isEmpty ? null : value,
+            source: isEmpty ? "missing" : "manual",
+            confidence: isEmpty ? 0 : 1,
+          };
+        }),
+      };
+    });
+  }
+
+  async function handleApproveAndDownload() {
+    if (!form) return;
+    setErrorMessage(null);
+    setIsApproving(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/forms/${form.form_id}/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ schema_data: form }),
+      });
+
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({ detail: "Failed to fill form." }));
+        throw new Error(typeof body.detail === "string" ? body.detail : "Failed to fill form.");
+      }
+
+      const blob = await res.blob();
+      const downloadName = extractFilenameFromHeader(
+        res.headers.get("Content-Disposition"),
+        `filled_${form.original_filename}`
+      );
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = downloadName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Failed to download form.");
+    } finally {
+      setIsApproving(false);
+    }
+  }
 
   const statusMeta: Record<
     BackendStatus,
@@ -80,6 +191,17 @@ export function AppShell() {
 
   return (
     <div className="min-h-screen flex flex-col">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void handleFileUpload(file);
+        }}
+      />
+
       {/* Header */}
       <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#111214]/80 backdrop-blur-xl">
         <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-4 px-6">
@@ -131,7 +253,7 @@ export function AppShell() {
             })}
           </nav>
 
-          {/* Status & CTA */}
+          {/* Status & Upload CTA */}
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -153,145 +275,80 @@ export function AppShell() {
             <motion.button
               type="button"
               whileTap={{ scale: 0.98 }}
-              className="flex items-center gap-2 rounded-full bg-[#FFFFFF] px-4 py-1.5 text-[13px] font-semibold text-[#111214] shadow-sm transition-opacity hover:opacity-90"
+              disabled={isUploading}
+              onClick={() => fileInputRef.current?.click()}
+              className="flex items-center gap-2 rounded-full bg-[#FFFFFF] px-4 py-1.5 text-[13px] font-semibold text-[#111214] shadow-sm transition-opacity hover:opacity-90 disabled:opacity-50"
             >
               <Upload className="h-3.5 w-3.5" />
-              <span>Upload Form</span>
+              <span>{isUploading ? "Extracting..." : "Upload Form"}</span>
             </motion.button>
           </div>
         </div>
       </header>
 
-      {/* Main Split Workspace */}
-      <main className="mx-auto w-full max-w-7xl flex-1 px-6 py-8">
+      {/* Main Workspace */}
+      <main className="mx-auto w-full max-w-7xl flex-1 px-6 py-6">
         <AnimatePresence mode="wait">
-          <motion.div
-            key={activeTab}
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-            className="grid grid-cols-1 gap-6 lg:grid-cols-12"
-          >
-            {/* Left Panel: Document Viewer Placeholder */}
-            <section className="lg:col-span-7 flex flex-col gap-4 rounded-2xl border border-white/[0.08] bg-[#1C1D20] p-6">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h1 className="text-[18px] font-semibold tracking-tight text-[#F5F5F7]">
-                    {activeTab === "forms" && "Document Workspace"}
-                    {activeTab === "vault" && "Profile Vault"}
-                    {activeTab === "signature" && "Signature Pad"}
-                  </h1>
-                  <p className="mt-1 text-[13px] text-[#8E9299]">
-                    {activeTab === "forms" &&
-                      "Interactive PDFs, scanned PDFs, and JPG/PNG form photos will render here with live bounding-box highlights."}
-                    {activeTab === "vault" &&
-                      "Saved reusable details auto-fill future forms and learn new fields as you review them."}
-                    {activeTab === "signature" &&
-                      "Draw your signature once to stamp it cleanly onto detected signature lines."}
-                  </p>
-                </div>
-                <span className="rounded-full border border-white/[0.08] bg-[#131416] px-3 py-1 text-[11px] font-medium text-[#8E9299]">
-                  Shell Ready
-                </span>
+          {activeTab === "forms" ? (
+            <motion.div
+              key="forms"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start"
+            >
+              <div className="lg:col-span-7">
+                <DocumentViewer
+                  form={form}
+                  activePage={activePage}
+                  onPageChange={setActivePage}
+                  hoveredFieldId={hoveredFieldId}
+                  focusedFieldId={focusedFieldId}
+                  onHoverField={setHoveredFieldId}
+                  onSelectField={(id) => {
+                    setFocusedFieldId(id);
+                  }}
+                  isUploading={isUploading}
+                  isDragging={isDragging}
+                  onDragStateChange={setIsDragging}
+                  onFileDrop={(file) => void handleFileUpload(file)}
+                  onOpenPicker={() => fileInputRef.current?.click()}
+                />
               </div>
-
-              <div className="mt-2 flex min-h-[380px] flex-col items-center justify-center rounded-xl border border-dashed border-white/[0.12] bg-[#131416] p-8 text-center">
-                <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-white/[0.08] bg-[#1C1D20]">
-                  <Upload className="h-5 w-5 text-[#8E9299]" />
-                </div>
-                <p className="mt-4 text-[14px] font-medium text-[#F5F5F7]">
-                  Drop a PDF or form photo to preview
-                </p>
-                <p className="mt-1.5 max-w-sm text-[12px] leading-relaxed text-[#8E9299]">
-                  Phase 1 supports AcroForm PDFs, scanned PDFs, and JPG/PNG images.
-                  Adapters and Sarvam APIs will be wired in the next step.
-                </p>
+              <div className="lg:col-span-5">
+                <ReviewPanel
+                  form={form}
+                  hoveredFieldId={hoveredFieldId}
+                  focusedFieldId={focusedFieldId}
+                  onHoverField={setHoveredFieldId}
+                  onFocusField={setFocusedFieldId}
+                  onUpdateField={handleUpdateField}
+                  onApprove={() => void handleApproveAndDownload()}
+                  isApproving={isApproving}
+                  errorMessage={errorMessage}
+                />
               </div>
-            </section>
-
-            {/* Right Panel: Review / Connection Card */}
-            <aside className="lg:col-span-5 flex flex-col gap-4">
-              {/* Backend Connection Card */}
-              <div className="rounded-2xl border border-white/[0.08] bg-[#1C1D20] p-6">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-[14px] font-semibold text-[#F5F5F7]">
-                    Backend Connection
-                  </h2>
-                  <span className="flex items-center gap-1.5 text-[12px]">
-                    <span
-                      className={`h-2 w-2 rounded-full ${statusMeta[backendStatus].dotClass}`}
-                    />
-                    <span className={statusMeta[backendStatus].textClass}>
-                      {statusMeta[backendStatus].label}
-                    </span>
-                  </span>
-                </div>
-                <p className="mt-2 text-[12px] text-[#8E9299]">
-                  Endpoint:{" "}
-                  <code className="rounded bg-[#131416] px-1.5 py-0.5 font-mono text-[11px] text-[#F5F5F7]">
-                    {API_BASE_URL}/health
-                  </code>
-                </p>
-                <div className="mt-4 flex items-center justify-between border-t border-white/[0.08] pt-3 text-[12px] text-[#8E9299]">
-                  <span>
-                    {lastChecked ? `Last checked at ${lastChecked}` : "Not checked yet"}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => void checkBackendHealth()}
-                    className="text-[#F5F5F7] underline-offset-4 hover:underline"
-                  >
-                    Re-check
-                  </button>
-                </div>
-              </div>
-
-              {/* Planned HITL Capabilities */}
-              <div className="rounded-2xl border border-white/[0.08] bg-[#1C1D20] p-6">
-                <h2 className="text-[14px] font-semibold text-[#F5F5F7]">
-                  Phase 1 Pipeline
-                </h2>
-                <ul className="mt-4 space-y-3 text-[13px]">
-                  <li className="flex items-center justify-between rounded-xl border border-white/[0.06] bg-[#131416] px-3.5 py-2.5">
-                    <span className="flex items-center gap-2.5 text-[#F5F5F7]">
-                      <ShieldCheck className="h-4 w-4 text-emerald-400" />
-                      Profile Vault Auto-Fill
-                    </span>
-                    <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
-                      Vault
-                    </span>
-                  </li>
-                  <li className="flex items-center justify-between rounded-xl border border-white/[0.06] bg-[#131416] px-3.5 py-2.5">
-                    <span className="flex items-center gap-2.5 text-[#F5F5F7]">
-                      <Mic className="h-4 w-4 text-violet-400" />
-                      One-Shot Ramble Mode
-                    </span>
-                    <span className="rounded-full bg-violet-500/15 px-2.5 py-0.5 text-[11px] font-medium text-violet-300">
-                      Voice
-                    </span>
-                  </li>
-                  <li className="flex items-center justify-between rounded-xl border border-white/[0.06] bg-[#131416] px-3.5 py-2.5">
-                    <span className="flex items-center gap-2.5 text-[#F5F5F7]">
-                      <FileText className="h-4 w-4 text-amber-400" />
-                      HITL Review &amp; Triage
-                    </span>
-                    <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-300">
-                      Gate
-                    </span>
-                  </li>
-                </ul>
-
-                <button
-                  type="button"
-                  disabled
-                  className="mt-5 w-full rounded-full bg-[#FFFFFF] px-4 py-2.5 text-[13px] font-semibold text-[#111214] opacity-40 cursor-not-allowed"
-                >
-                  Approve &amp; Download Filled Form
-                </button>
-              </div>
-            </aside>
-          </motion.div>
+            </motion.div>
+          ) : (
+            <motion.div
+              key={activeTab}
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              className="mx-auto max-w-2xl rounded-2xl border border-white/[0.08] bg-[#1C1D20] p-8 text-center"
+            >
+              <h1 className="text-[18px] font-semibold text-[#F5F5F7]">
+                {activeTab === "vault" ? "Profile Vault" : "Signature Pad"}
+              </h1>
+              <p className="mt-2 text-[13px] text-[#8E9299]">
+                {activeTab === "vault"
+                  ? "Reusable personal details and live vault learning will be wired next."
+                  : "Draw and store your transparent PNG signature to stamp onto forms automatically."}
+              </p>
+            </motion.div>
+          )}
         </AnimatePresence>
       </main>
     </div>

@@ -5,6 +5,7 @@ python-dotenv
 python-multipart
 httpx
 pypdf
+pypdfium2
 reportlab
 Pillow
 langgraph

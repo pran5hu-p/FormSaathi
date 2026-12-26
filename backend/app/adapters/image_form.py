@@ -1,0 +1,216 @@
+import base64
+from io import BytesIO
+from pathlib import Path
+import re
+from uuid import uuid4
+
+from PIL import Image, ImageDraw, ImageFont
+
+from app.adapters.base import FormAdapter
+from app.schemas.form import (
+    BoundingBox,
+    CanonicalFormSchema,
+    FieldSource,
+    FieldType,
+    FormField,
+)
+
+
+def _humanize_title(filename: str) -> str:
+    stem = Path(filename).stem.replace("_", " ").replace("-", " ").strip()
+    stem = re.sub(r"\s+", " ", stem)
+    return stem.title() if stem else "Printed Form Image"
+
+
+def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for candidate in ("arial.ttf", "DejaVuSans.ttf", "seguisym.ttf"):
+        try:
+            return ImageFont.truetype(candidate, size=size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def _decode_signature_data_url(value: str) -> Image.Image | None:
+    if not value.startswith("data:image/"):
+        return None
+    try:
+        _, b64 = value.split(",", 1)
+        raw = base64.b64decode(b64)
+        return Image.open(BytesIO(raw)).convert("RGBA")
+    except Exception:
+        return None
+
+
+def _draw_checkmark(draw: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2: int) -> None:
+    w = max(1, x2 - x1)
+    h = max(1, y2 - y1)
+    stroke = max(2, min(w, h) // 6)
+    p1 = (x1 + w * 0.22, y1 + h * 0.54)
+    p2 = (x1 + w * 0.43, y1 + h * 0.76)
+    p3 = (x1 + w * 0.80, y1 + h * 0.24)
+    draw.line([p1, p2, p3], fill=(17, 24, 39, 255), width=stroke, joint="curve")
+
+
+def _sample_vision_fields() -> list[FormField]:
+    # TODO: replace with Sarvam Vision in Step 3
+    return [
+        FormField(
+            id="img_full_name",
+            label="Full Name",
+            type=FieldType.TEXT,
+            required=True,
+            target_ref="vision_full_name",
+            bbox=BoundingBox(x1=0.28, y1=0.18, x2=0.86, y2=0.23, page=1),
+            value=None,
+            confidence=0.0,
+            source=FieldSource.MISSING,
+            is_reusable=True,
+        ),
+        FormField(
+            id="img_dob",
+            label="Date of Birth",
+            type=FieldType.DATE,
+            required=True,
+            target_ref="vision_dob",
+            bbox=BoundingBox(x1=0.28, y1=0.27, x2=0.56, y2=0.32, page=1),
+            value=None,
+            confidence=0.0,
+            source=FieldSource.MISSING,
+            is_reusable=True,
+        ),
+        FormField(
+            id="img_mobile",
+            label="Mobile Number",
+            type=FieldType.NUMBER,
+            required=True,
+            target_ref="vision_mobile",
+            bbox=BoundingBox(x1=0.28, y1=0.36, x2=0.62, y2=0.41, page=1),
+            value=None,
+            confidence=0.0,
+            source=FieldSource.MISSING,
+            is_reusable=True,
+        ),
+        FormField(
+            id="img_address",
+            label="Residential Address",
+            type=FieldType.TEXT,
+            required=False,
+            target_ref="vision_address",
+            bbox=BoundingBox(x1=0.28, y1=0.45, x2=0.86, y2=0.52, page=1),
+            value=None,
+            confidence=0.0,
+            source=FieldSource.MISSING,
+            is_reusable=True,
+        ),
+        FormField(
+            id="img_declaration",
+            label="I Agree to Declaration",
+            type=FieldType.CHECKBOX,
+            required=True,
+            target_ref="vision_declaration",
+            bbox=BoundingBox(x1=0.10, y1=0.60, x2=0.14, y2=0.64, page=1),
+            value=None,
+            confidence=0.0,
+            source=FieldSource.MISSING,
+            is_reusable=False,
+        ),
+        FormField(
+            id="img_applicant_type",
+            label="Applicant Category",
+            type=FieldType.RADIO,
+            options=["Student", "Staff", "Guest"],
+            required=False,
+            target_ref="vision_category",
+            bbox=BoundingBox(x1=0.28, y1=0.67, x2=0.58, y2=0.72, page=1),
+            value=None,
+            confidence=0.0,
+            source=FieldSource.MISSING,
+            is_reusable=False,
+        ),
+        FormField(
+            id="img_signature",
+            label="Applicant Signature",
+            type=FieldType.SIGNATURE,
+            required=True,
+            target_ref="vision_signature",
+            bbox=BoundingBox(x1=0.58, y1=0.80, x2=0.88, y2=0.90, page=1),
+            value=None,
+            confidence=0.0,
+            source=FieldSource.MISSING,
+            is_reusable=True,
+        ),
+    ]
+
+
+class ImageFormAdapter(FormAdapter):
+    """Adapter for JPG/PNG photos of printed forms (Sarvam Vision stub + Pillow overlay)."""
+
+    async def extract(
+        self,
+        file_bytes: bytes,
+        filename: str,
+        form_id: str | None = None,
+    ) -> CanonicalFormSchema:
+        # TODO: replace with Sarvam Vision in Step 3
+        _ = Image.open(BytesIO(file_bytes)).size  # validate image bytes
+        return CanonicalFormSchema(
+            form_id=form_id or str(uuid4()),
+            title=_humanize_title(filename),
+            source_type="image",
+            original_filename=filename,
+            page_count=1,
+            fields=_sample_vision_fields(),
+        )
+
+    async def fill(
+        self,
+        file_bytes: bytes,
+        schema: CanonicalFormSchema,
+    ) -> bytes:
+        original = Image.open(BytesIO(file_bytes))
+        orig_format = (original.format or "PNG").upper()
+        base = original.convert("RGBA")
+        overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        width, height = base.size
+
+        for field in schema.fields:
+            if field.bbox is None or field.value is None or field.value == "":
+                continue
+            x1 = int(field.bbox.x1 * width)
+            y1 = int(field.bbox.y1 * height)
+            x2 = int(field.bbox.x2 * width)
+            y2 = int(field.bbox.y2 * height)
+            box_w = max(1, x2 - x1)
+            box_h = max(1, y2 - y1)
+
+            if field.type == FieldType.CHECKBOX:
+                checked = field.value is True or (
+                    isinstance(field.value, str)
+                    and field.value.lower() in {"true", "yes", "1", "on", "checked"}
+                )
+                if checked:
+                    _draw_checkmark(draw, x1, y1, x2, y2)
+            elif field.type == FieldType.SIGNATURE and isinstance(field.value, str):
+                sig = _decode_signature_data_url(field.value)
+                if sig is not None:
+                    sig.thumbnail((box_w, box_h), Image.Resampling.LANCZOS)
+                    paste_x = x1 + (box_w - sig.width) // 2
+                    paste_y = y1 + (box_h - sig.height) // 2
+                    overlay.alpha_composite(sig, (paste_x, paste_y))
+            else:
+                text = str(field.value)
+                font_size = max(12, min(32, int(box_h * 0.62)))
+                font = _load_font(font_size)
+                pad_x = max(4, int(box_w * 0.02))
+                text_y = y1 + max(0, (box_h - font_size) // 2)
+                draw.text((x1 + pad_x, text_y), text, fill=(17, 24, 39, 255), font=font)
+
+        merged = Image.alpha_composite(base, overlay)
+        out = BytesIO()
+        if orig_format in {"JPEG", "JPG"}:
+            merged.convert("RGB").save(out, format="JPEG", quality=92)
+        else:
+            merged.save(out, format="PNG")
+        return out.getvalue()
