@@ -129,7 +129,26 @@ def _choose_llm_budget(
     transcript: str,
     schema: CanonicalFormSchema,
 ) -> tuple[Literal["low", "medium"], int]:
-    """Select reasoning_effort and starting max_tokens based on form/transcript complexity."""
+    """Select `reasoning_effort` and starting `max_tokens` based on complexity.
+
+    Args:
+        transcript: User's raw voice/text transcript.
+        schema: Current `CanonicalFormSchema` being filled.
+
+    What it does:
+        Checks field count, word count, relative-date terms (e.g., `kal`, `tomorrow`),
+        and self-correction markers (e.g., `nahi`, `actually`) to pick the smallest
+        effective LLM budget.
+
+    Returns:
+        Tuple `(reasoning_effort, max_tokens)`:
+        - Simple (<=10 fields, <=35 words, clean): `("low", 4000)`
+        - Medium (11-24 fields, >35 words, relative dates, or conflicts): `("medium", 6000)`
+        - Large (25+ fields): `("medium", 10000)`
+
+    Edge cases covered:
+        - Case-insensitive word-boundary regexes prevent false triggers inside words.
+    """
     field_count = len(schema.fields)
     word_count = len(transcript.split())
     lower = transcript.lower()
@@ -149,6 +168,29 @@ def _choose_llm_budget(
     if field_count >= 11 or word_count > 35 or has_relative_date or has_conflict:
         return "medium", 6000
     return "low", 4000
+
+
+SUPPORTED_LANGUAGES: dict[str, tuple[str, str]] = {
+    # code: (Human-readable prompt instruction, Bulbul TTS BCP-47 code)
+    "hinglish": ("plain Hinglish (Hindi written in Roman English letters)", "hi-IN"),
+    "en-IN": ("clear, simple Indian English", "en-IN"),
+    "hi-IN": ("simple Hindi (Devanagari script)", "hi-IN"),
+    "bn-IN": ("simple Bengali (Bangla script)", "bn-IN"),
+    "ta-IN": ("simple Tamil", "ta-IN"),
+    "te-IN": ("simple Telugu", "te-IN"),
+    "mr-IN": ("simple Marathi", "mr-IN"),
+    "gu-IN": ("simple Gujarati", "gu-IN"),
+    "kn-IN": ("simple Kannada", "kn-IN"),
+    "ml-IN": ("simple Malayalam", "ml-IN"),
+    "pa-IN": ("simple Punjabi (Gurmukhi script)", "pa-IN"),
+    "od-IN": ("simple Odia", "od-IN"),
+}
+
+
+def resolve_language(language_code: str | None) -> tuple[str, str]:
+    """Return `(prompt_label, tts_bcp47_code)` for a saved or detected language."""
+    key = (language_code or "hinglish").strip()
+    return SUPPORTED_LANGUAGES.get(key, SUPPORTED_LANGUAGES["hinglish"])
 
 
 def _strip_json_fences(raw: str) -> str:
@@ -284,7 +326,18 @@ def _mock_ramble_extract(
         and f.type != FieldType.SIGNATURE
     ]
 
-    if detected_language == "hi-IN":
+    if not updates and re.search(
+        r"\b(eat|lunch|dinner|breakfast|weather|joke|movie|song|code|recipe|who is|what is the capital)\b",
+        lower,
+    ):
+        redirect = (
+            "Main sirf is form ko bharne me help kar sakta hoon. Kripya missing form fields batayein."
+            if detected_language in {"hi-IN", "hinglish"}
+            else "I can only help you fill out this form. Please share the missing form details."
+        )
+        return RambleExtractionResult(updates=[], agent_reply=redirect, needs_followup=True)
+
+    if detected_language in {"hi-IN", "hinglish"}:
         if updates and missing:
             reply = (
                 f"Maine {len(updates)} field update kar diye hain. "
@@ -331,8 +384,23 @@ class SarvamService:
     async def parse_form_image(self, image_bytes: bytes, page: int = 1) -> list[FormField]:
         """Parse a form image with Sarvam Vision (`doc-ai/v1/job/parse`).
 
-        Returns an empty list in mock mode or when live layout extraction is unavailable,
-        allowing adapters to use their clean stub fallback.
+        Args:
+            image_bytes: PNG/JPG bytes of a single form page.
+            page: 1-indexed page number assigned to returned `BoundingBox` entries.
+
+        What it does:
+            Uploads the image to Sarvam Document AI, extracts detected field labels,
+            types, options, and normalized `[x1, y1, x2, y2]` bounding boxes into
+            `FormField` objects.
+
+        Returns:
+            List of `FormField` items, or `[]` in `mock_mode` / when Vision fails so
+            callers can fall back to stub fields.
+
+        Edge cases covered:
+            - Unknown field types safely default to `FieldType.TEXT`.
+            - Invalid or inverted `bbox` arrays are skipped (`bbox=None`).
+            - Network/HTTP errors return `[]` rather than crashing the upload flow.
         """
         if self.mock_mode:
             return []
@@ -401,7 +469,23 @@ class SarvamService:
         audio_bytes: bytes,
         filename: str = "voice.webm",
     ) -> tuple[str, str]:
-        """Transcribe audio via Saaras v4 (`POST /speech-to-text`)."""
+        """Transcribe audio via Saaras v4 (`POST /speech-to-text`).
+
+        Args:
+            audio_bytes: Raw recorded audio clip bytes.
+            filename: Clip filename used to infer audio MIME type (`webm`/`wav`/`mp3`/`m4a`).
+
+        What it does:
+            Sends `multipart/form-data` audio with `model="saaras:v4"` to Sarvam STT
+            and reads back the transcript plus detected BCP-47 language code.
+
+        Returns:
+            Tuple `(transcript, detected_language_code)` (e.g., `("...", "hi-IN")`).
+
+        Edge cases covered:
+            - In `mock_mode`, returns a realistic Hinglish sample and `"hi-IN"`.
+            - Defaults unknown extensions to `audio/webm` and missing language to `"en-IN"`.
+        """
         if self.mock_mode:
             return (
                 "Mera naam Aarav Sharma hai, roll number 22CS104, emergency contact 9876543210, room type Single",
@@ -439,6 +523,27 @@ class SarvamService:
         max_tokens: int = 4000,
         reasoning_effort: Literal["low", "medium"] = "low",
     ) -> str:
+        """Send a chat completion request to `sarvam-105b` and enforce non-truncated output.
+
+        Args:
+            system_prompt: System instruction string.
+            user_prompt: User/data prompt string.
+            temperature: Sampling temperature.
+            max_tokens: Output + reasoning token budget for this request.
+            reasoning_effort: `"low"` or `"medium"` effort passed to `sarvam-105b`.
+
+        What it does:
+            Calls `POST /v2/chat/completions` with timeout protection, inspects
+            `finish_reason` and `message.content`, and ensures the response is complete.
+
+        Returns:
+            Non-empty `message.content` string.
+
+        Edge cases covered:
+            - Raises `TruncatedLLMResponseError` when `finish_reason == "length"`.
+            - Raises `TruncatedLLMResponseError` when `sarvam-105b` exhausts tokens on
+              `reasoning_content` and leaves `content` empty/`None`.
+        """
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
             resp = await client.post(
                 f"{SARVAM_BASE_URL}/v2/chat/completions",
@@ -476,9 +581,32 @@ class SarvamService:
         vault_data: dict[str, str],
         detected_language: str | None = None,
     ) -> RambleExtractionResult:
-        """Use Sarvam 105B for One-Shot Ramble Mode with adaptive reasoning & token escalation.
+        """Extract multiple fields from a messy transcript using Sarvam 105B (Ramble Mode).
 
-        Capped at MAX_LLM_ATTEMPTS=2 (initial + 1 smart retry) to keep live voice snappy.
+        Args:
+            transcript: Spoken/typed text in English, Hinglish, or a regional language.
+            schema: Current `CanonicalFormSchema` whose fields should be matched.
+            vault_data: Key/value hints from the user's Profile Vault.
+            detected_language: Optional BCP-47 language code from Saaras v4.
+
+        What it does:
+            Chooses an adaptive `(reasoning_effort, max_tokens)` budget, injects
+            `today_date` for relative-date resolution, sends compact sparse field
+            descriptors, validates the JSON with Pydantic v2, and performs at most
+            1 smart retry (`MAX_LLM_ATTEMPTS=2`):
+            - On truncation: doubles `max_tokens` (capped at `16000`) and drops `source_snippet`.
+            - On validation error: escalates `reasoning_effort` (`low` -> `medium`) and
+              appends the validation error.
+
+        Returns:
+            Validated `RambleExtractionResult` with `updates`, `agent_reply` (mirrored
+            in the user's language), `needs_followup`, and `used_fallback`.
+
+        Edge cases covered:
+            - Sparse updates avoid echoing unmentioned fields on 25+ field forms.
+            - Self-corrections pick the latest value; ambiguity lowers confidence `< 0.75`.
+            - Never silently downgrades: logs warnings and sets `used_fallback=True` if
+              both live attempts fail.
         """
         lang = detected_language or _detect_language_mock(transcript)
         if self.mock_mode:
@@ -496,24 +624,34 @@ class SarvamService:
         ]
         today = date.today()
         system_prompt = (
-            "You are FormSathi's structured extraction engine. "
+            "You are FormSathi's strict form-filling extraction engine. "
+            "SCOPE GUARDRAIL (MANDATORY): You ONLY help the user fill the provided form. "
+            "If the user's message is off-topic or unrelated to filling the form (e.g., food/lunch, "
+            "jokes, weather, coding, trivia, casual chat), DO NOT answer the off-topic question — "
+            "return updates: [], needs_followup: true, and politely redirect in reply_language back "
+            "to filling the missing form fields.\n"
             "Given a messy voice transcript in English, Hinglish, or any Indian language, "
             "extract ONLY the fields explicitly mentioned in the transcript (sparse updates — "
-            "do NOT echo unmentioned fields). Normalize all values into crisp, formal English "
-            "suitable for official paperwork (dates as DD/MM/YYYY, resolving relative dates "
-            "using today_date). If the user self-corrects, choose the latest value; if a detail "
-            "is genuinely ambiguous or conflicting, lower confidence below 0.75 so HITL flags it. "
+            "do NOT echo unmentioned fields). "
+            "FORM VALUE LANGUAGE: By default, normalize all extracted form values into crisp, "
+            "formal English suitable for official paperwork (dates as DD/MM/YYYY, resolving "
+            "relative dates using today_date). HOWEVER, if the user explicitly says to fill the "
+            "form in a specific language (e.g., 'fill in Hindi', 'Tamil me bharo'), write the "
+            "extracted form values in THAT requested language instead of English. "
+            "If the user self-corrects, choose the latest value; if a detail is genuinely "
+            "ambiguous or conflicting, lower confidence below 0.75 so HITL flags it. "
             "Reply with ONLY valid JSON matching this schema:\n"
             '{"updates": [{"field_id": "...", "value": "... or true/false", '
             '"confidence": 0.0-1.0, "source_snippet": "..."}], '
-            '"agent_reply": "short helpful follow-up in the user\'s spoken language", '
+            '"agent_reply": "short helpful follow-up in reply_language ONLY about the form", '
             '"needs_followup": true/false}'
         )
+        reply_label, _ = resolve_language(lang)
         base_user_prompt = json.dumps(
             {
                 "today_date": today.isoformat(),
                 "today_weekday": today.strftime("%A"),
-                "spoken_language": lang,
+                "reply_language": reply_label,
                 "transcript": transcript,
                 "vault_hints": vault_data,
                 "form_fields": fields_desc,
@@ -581,14 +719,36 @@ class SarvamService:
         field_label: str,
         field_type: str,
         context_hint: str = "",
+        language_code: str | None = None,
     ) -> str:
-        """Explain bureaucratic form jargon in plain Hinglish via Sarvam 105B."""
+        """Explain bureaucratic form jargon in the user's preferred language via Sarvam 105B.
+
+        Args:
+            field_label: Human-readable field label (e.g., `"MICR Code"`).
+            field_type: Canonical field type string (`"text"`, `"number"`, etc.).
+            context_hint: Form title for additional context.
+            language_code: Preferred language code (e.g., `"hinglish"`, `"en-IN"`, `"ta-IN"`).
+
+        What it does:
+            Prompts `sarvam-105b` (`reasoning_effort="low"`, `max_tokens=2048`) to
+            explain what the field means and where to find it in 2 short sentences in
+            the user's chosen language. Retries once with doubled tokens if truncated.
+
+        Returns:
+            Explanation string in the requested language.
+
+        Edge cases covered:
+            - Defaults to `"hinglish"` when `language_code` is missing or unknown.
+            - In `mock_mode` or on API failure, falls back to `_JargonDictionary.lookup()`.
+            - Bumps `max_tokens` once if the initial response is truncated.
+        """
         if self.mock_mode:
             return _JargonDictionary.lookup(field_label, field_type)
 
+        lang_label, _ = resolve_language(language_code)
         system_prompt = (
             "You are FormSathi's friendly Indian paperwork helper. "
-            "Explain the requested form field in 2 short, plain Hinglish sentences: "
+            f"Explain the requested form field in 2 short sentences in {lang_label}: "
             "(1) what it means, and (2) where the user can find it."
         )
         user_prompt = (
@@ -624,10 +784,28 @@ class SarvamService:
         text: str,
         language_code: str = "en-IN",
     ) -> bytes | None:
-        """Synthesize voice reply via Bulbul TTS (`POST /text-to-speech`)."""
+        """Synthesize voice reply via Bulbul TTS (`POST /text-to-speech`).
+
+        Args:
+            text: Short reply text to speak back to the user.
+            language_code: BCP-47 language code (or `"hinglish"`, mapped to `"hi-IN"`).
+
+        What it does:
+            Calls `POST /text-to-speech` with `model="bulbul:v4-flash"` and decodes
+            the first base64 WAV audio chunk returned in `audios`.
+
+        Returns:
+            Raw WAV bytes, or `None` in `mock_mode`, empty text, or on TTS error.
+
+        Edge cases covered:
+            - Maps `"hinglish"` and unknown codes safely to a valid Bulbul BCP-47 code.
+            - Truncates input text to 2,400 chars (within REST API limit).
+            - Returns `None` gracefully on HTTP errors so text responses still succeed.
+        """
         if self.mock_mode or not text.strip():
             return None
 
+        _, tts_lang = resolve_language(language_code)
         try:
             async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
                 resp = await client.post(
@@ -635,7 +813,7 @@ class SarvamService:
                     headers=self._headers(json_content=True),
                     json={
                         "text": text[:2400],
-                        "target_language_code": language_code,
+                        "target_language_code": tts_lang,
                         "model": "bulbul:v4-flash",
                         "speaker": "ishita_enhi_companion",
                         "pace": 1.0,

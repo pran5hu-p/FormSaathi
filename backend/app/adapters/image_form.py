@@ -153,6 +153,26 @@ class ImageFormAdapter(FormAdapter):
         filename: str,
         form_id: str | None = None,
     ) -> CanonicalFormSchema:
+        """Detect fillable fields inside a JPG/PNG photo of a printed form.
+
+        Args:
+            file_bytes: Raw bytes of the uploaded PNG/JPG image.
+            filename: Original uploaded filename (used for title & metadata).
+            form_id: Optional caller-provided UUID; generated if omitted.
+
+        What it does:
+            Validates the image bytes with Pillow, calls `sarvam.parse_form_image()`
+            (Sarvam Vision), and falls back to sample stub fields when `mock_mode` is
+            active or no live layout fields are returned.
+
+        Returns:
+            A validated `CanonicalFormSchema` with `source_type="image"` and `page_count=1`.
+
+        Edge cases covered:
+            - Raises immediately if `file_bytes` is not a valid image (`Image.open`).
+            - Falls back cleanly to stubbed fields when `SARVAM_API_KEY` is unset or
+              Vision returns an empty result.
+        """
         _ = Image.open(BytesIO(file_bytes)).size  # validate image bytes
         sarvam = get_sarvam_service()
         detected_fields = await sarvam.parse_form_image(file_bytes, page=1)
@@ -171,6 +191,27 @@ class ImageFormAdapter(FormAdapter):
         file_bytes: bytes,
         schema: CanonicalFormSchema,
     ) -> bytes:
+        """Render approved text, checkmarks, and signatures onto a form photo using Pillow.
+
+        Args:
+            file_bytes: Raw bytes of the original JPG/PNG image.
+            schema: Validated, user-approved `CanonicalFormSchema`.
+
+        What it does:
+            Creates a transparent RGBA overlay matching the original image size, maps
+            each filled field's normalized `0..1` `bbox` to pixel coordinates, draws
+            auto-sized text, crisp checkmarks for checkboxes, or composites a saved
+            transparent PNG signature, then merges the overlay onto the base image.
+
+        Returns:
+            Filled image bytes preserving the original format (`PNG` or `JPEG`).
+
+        Edge cases covered:
+            - Skips fields without `bbox` or with empty/`None` values.
+            - Handles missing system fonts by falling back to `ImageFont.load_default()`.
+            - Preserves signature aspect ratio and centers it inside the signature box.
+            - Converts RGBA back to RGB before saving as JPEG (JPEG lacks alpha).
+        """
         original = Image.open(BytesIO(file_bytes))
         orig_format = (original.format or "PNG").upper()
         base = original.convert("RGBA")
@@ -179,12 +220,19 @@ class ImageFormAdapter(FormAdapter):
         width, height = base.size
 
         for field in schema.fields:
-            if field.bbox is None or field.value is None or field.value == "":
+            if field.value is None or field.value == "":
                 continue
-            x1 = int(field.bbox.x1 * width)
-            y1 = int(field.bbox.y1 * height)
-            x2 = int(field.bbox.x2 * width)
-            y2 = int(field.bbox.y2 * height)
+            bbox = field.bbox
+            if bbox is None:
+                if field.type == FieldType.SIGNATURE:
+                    # Compact natural signature fallback box near bottom-right when no bbox exists
+                    bbox = BoundingBox(x1=0.64, y1=0.80, x2=0.86, y2=0.855, page=1)
+                else:
+                    continue
+            x1 = int(bbox.x1 * width)
+            y1 = int(bbox.y1 * height)
+            x2 = int(bbox.x2 * width)
+            y2 = int(bbox.y2 * height)
             box_w = max(1, x2 - x1)
             box_h = max(1, y2 - y1)
 

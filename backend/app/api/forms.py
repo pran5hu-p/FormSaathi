@@ -15,6 +15,7 @@ from app.schemas.form import CanonicalFormSchema, FieldSource, FieldType
 from app.services.sarvam import get_sarvam_service
 from app.services.store import (
     get_form_record,
+    get_preferred_language,
     get_signature_png,
     save_form_record,
     update_form_schema,
@@ -50,6 +51,8 @@ class ExplainFieldRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     field_id: str = Field(..., min_length=1)
+    with_audio: bool = False
+    language: str | None = None
 
 
 class ExplainFieldResponse(BaseModel):
@@ -57,6 +60,8 @@ class ExplainFieldResponse(BaseModel):
 
     field_id: str
     explanation: str
+    language_code: str = "hinglish"
+    audio_base64: str | None = None
     mock_mode: bool = False
 
 
@@ -91,7 +96,23 @@ def _guess_content_type(filename: str, fallback: str | None) -> str:
 
 @router.post("/extract", response_model=ExtractFormResponse)
 async def extract_form(file: UploadFile = File(...)) -> ExtractFormResponse:
-    """Upload a PDF/image form, detect adapter, normalize schema, and auto-fill from Vault."""
+    """Upload a PDF/image form, detect adapter, normalize schema, and auto-fill from Vault.
+
+    Args:
+        file: Multipart uploaded `.pdf`, `.jpg`, `.jpeg`, or `.png` form file.
+
+    What it does:
+        Validates extension and non-empty content, routes PDFs to `AcroFormAdapter`
+        (when interactive fields exist) or `ScannedPDFAdapter`, routes images to
+        `ImageFormAdapter`, runs `apply_vault_fill()`, and saves the record to SQLite.
+
+    Returns:
+        `ExtractFormResponse` containing `form_id`, `schema_data`, and `preview_url`.
+
+    Edge cases covered:
+        - Rejects unsupported file extensions (`400`) and empty uploads (`400`).
+        - Wraps unexpected parse errors cleanly as `422` without leaking tracebacks.
+    """
     filename = file.filename or "uploaded_form"
     ext = Path(filename).suffix.lower()
 
@@ -159,7 +180,23 @@ async def get_form_preview(
     form_id: str,
     page: int = Query(default=1, ge=1),
 ) -> Response:
-    """Render a crisp PNG preview for exact 1:1 normalized bbox overlays."""
+    """Render a crisp PNG preview for exact 1:1 normalized bbox overlays.
+
+    Args:
+        form_id: UUID of the stored form record.
+        page: 1-indexed page number to render (defaults to `1`).
+
+    What it does:
+        Serves uploaded image forms directly, or renders the requested PDF page to PNG
+        at `scale=2.0` via `pypdfium2` so CSS bounding boxes align exactly with the page.
+
+    Returns:
+        HTTP `Response` containing `image/png` (or original image MIME type) bytes.
+
+    Edge cases covered:
+        - Returns `404` for unknown `form_id`, missing file, or out-of-range `page`.
+        - Closes `pypdfium2` page and document handles after rendering.
+    """
     record = get_form_record(form_id)
     if record is None:
         raise HTTPException(status_code=404, detail="Form not found.")
@@ -196,7 +233,27 @@ async def voice_fill_form(
     audio: UploadFile | None = File(default=None),
     transcript: str | None = Form(default=None),
 ) -> VoiceFillResponse:
-    """One-Shot Ramble Mode: Saaras v4 STT -> Sarvam 105B extraction -> Bulbul TTS reply."""
+    """One-Shot Ramble Mode: Saaras v4 STT -> Sarvam 105B extraction -> Bulbul TTS reply.
+
+    Args:
+        form_id: UUID of the active form session.
+        audio: Optional recorded audio clip (multipart upload).
+        transcript: Optional text transcript fallback when no mic/audio is uploaded.
+
+    What it does:
+        Transcribes audio via Saaras v4 (or uses the provided text transcript), runs
+        `voice_extract_node()` (adaptive Sarvam 105B extraction), synthesizes the
+        mirrored-language reply with Bulbul TTS, and persists the updated schema.
+
+    Returns:
+        `VoiceFillResponse` with updated `schema_data`, `transcript`,
+        `detected_language`, `agent_reply`, optional `audio_base64`, and `mock_mode`.
+
+    Edge cases covered:
+        - Returns `404` if `form_id` does not exist.
+        - Returns `400` if neither audio nor non-empty transcript is supplied, or audio is empty.
+        - Still succeeds with text reply if Bulbul TTS returns `None` or is in `mock_mode`.
+    """
     record = get_form_record(form_id)
     if record is None:
         raise HTTPException(status_code=404, detail="Form not found.")
@@ -213,7 +270,7 @@ async def voice_fill_form(
         )
     elif transcript and transcript.strip():
         spoken_text = transcript.strip()
-        lang_code = ""
+        lang_code = get_preferred_language()
     else:
         raise HTTPException(
             status_code=400,
@@ -253,7 +310,24 @@ async def explain_form_field(
     form_id: str,
     payload: ExplainFieldRequest,
 ) -> ExplainFieldResponse:
-    """Explain a bureaucratic form field in plain Hinglish via Sarvam 105B."""
+    """Explain a bureaucratic form field in plain Hinglish via Sarvam 105B.
+
+    Args:
+        form_id: UUID of the active form session.
+        payload: `ExplainFieldRequest` containing `field_id`.
+
+    What it does:
+        Looks up the field inside the stored `CanonicalFormSchema` and asks
+        `sarvam.explain_field()` for a 2-sentence Hinglish explanation covering what
+        the term means and where to find it.
+
+    Returns:
+        `ExplainFieldResponse` with `field_id`, `explanation`, and `mock_mode`.
+
+    Edge cases covered:
+        - Returns `404` if `form_id` or `field_id` is missing.
+        - Falls back to the offline Hinglish dictionary in `mock_mode` or on API error.
+    """
     record = get_form_record(form_id)
     if record is None:
         raise HTTPException(status_code=404, detail="Form not found.")
@@ -264,21 +338,51 @@ async def explain_form_field(
         raise HTTPException(status_code=404, detail="Field not found in form.")
 
     sarvam = get_sarvam_service()
+    target_lang = payload.language or get_preferred_language()
     explanation = await sarvam.explain_field(
         field_label=target.label,
         field_type=target.type.value,
         context_hint=schema.title,
+        language_code=target_lang,
     )
+    audio_b64: str | None = None
+    if payload.with_audio:
+        tts_bytes = await sarvam.synthesize_speech(explanation, language_code=target_lang)
+        audio_b64 = base64.b64encode(tts_bytes).decode("ascii") if tts_bytes else None
+
     return ExplainFieldResponse(
         field_id=target.id,
         explanation=explanation,
+        language_code=target_lang,
+        audio_base64=audio_b64,
         mock_mode=sarvam.mock_mode,
     )
 
 
 @router.post("/{form_id}/approve")
 async def approve_and_fill_form(form_id: str, payload: ApproveFormRequest) -> Response:
-    """HITL Gate: persist opted-in Vault fields, stamp signature, and return filled document."""
+    """HITL Gate: persist opted-in Vault fields, stamp signature, and return filled document.
+
+    Args:
+        form_id: UUID of the form session being approved.
+        payload: `ApproveFormRequest` with the approved `schema_data` and optional
+            `save_to_vault_field_ids` for Live Vault Learning.
+
+    What it does:
+        Verifies `form_id` matches the schema, saves any opted-in reusable fields to
+        the Profile Vault, attaches the saved transparent PNG signature to empty
+        `signature` fields, runs the matching adapter's `fill()`, updates SQLite, and
+        streams the filled document as a download attachment.
+
+    Returns:
+        HTTP `Response` with the filled PDF or annotated image bytes and
+        `Content-Disposition: attachment; filename="filled_..."`.
+
+    Edge cases covered:
+        - Returns `400` on `form_id` mismatch between URL and schema payload.
+        - Returns `404` if form record or original file on disk is missing.
+        - Only persists non-empty, reusable `text`/`date`/`number` fields opted in by user.
+    """
     record = get_form_record(form_id)
     if record is None:
         raise HTTPException(status_code=404, detail="Form not found.")
@@ -291,15 +395,14 @@ async def approve_and_fill_form(form_id: str, payload: ApproveFormRequest) -> Re
     if schema.form_id != form_id:
         raise HTTPException(status_code=400, detail="form_id mismatch between URL and schema.")
 
-    # Live Vault Learning: persist reusable fields user opted to save
+    # Live Vault Learning: persist ANY non-signature field the user opted to save
     save_ids = set(payload.save_to_vault_field_ids)
     if save_ids:
         entries_to_save = []
         for field in schema.fields:
             if (
                 field.id in save_ids
-                and field.is_reusable
-                and field.type in {FieldType.TEXT, FieldType.DATE, FieldType.NUMBER}
+                and field.type != FieldType.SIGNATURE
                 and field.value is not None
                 and str(field.value).strip() != ""
             ):

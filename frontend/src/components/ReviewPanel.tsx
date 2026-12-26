@@ -83,9 +83,12 @@ export function ReviewPanel({
   const audioChunksRef = useRef<Blob[]>([]);
 
   const [saveToVaultMap, setSaveToVaultMap] = useState<Record<string, boolean>>({});
+  const [savingVaultId, setSavingVaultId] = useState<string | null>(null);
   const [explanations, setExplanations] = useState<Record<string, string>>({});
   const [explainingId, setExplainingId] = useState<string | null>(null);
+  const [listeningId, setListeningId] = useState<string | null>(null);
   const [openHintId, setOpenHintId] = useState<string | null>(null);
+  const explainAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const [isRecording, setIsRecording] = useState(false);
   const [isProcessingVoice, setIsProcessingVoice] = useState(false);
@@ -201,6 +204,73 @@ export function ReviewPanel({
       }
     } finally {
       setExplainingId(null);
+    }
+  }
+
+  async function handleListenExplanation(fieldId: string) {
+    if (!form) return;
+    if (listeningId === fieldId && explainAudioRef.current) {
+      explainAudioRef.current.pause();
+      explainAudioRef.current = null;
+      setListeningId(null);
+      return;
+    }
+    setListeningId(fieldId);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/forms/${form.form_id}/explain-field`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ field_id: fieldId, with_audio: true }),
+      });
+      if (!res.ok) {
+        setListeningId(null);
+        return;
+      }
+      const parsed = ExplainFieldResponseSchema.safeParse(await res.json());
+      if (parsed.success) {
+        setExplanations((prev) => ({ ...prev, [fieldId]: parsed.data.explanation }));
+        if (parsed.data.audio_base64) {
+          if (explainAudioRef.current) explainAudioRef.current.pause();
+          const audio = new Audio(`data:audio/wav;base64,${parsed.data.audio_base64}`);
+          explainAudioRef.current = audio;
+          audio.onended = () => setListeningId(null);
+          audio.onerror = () => setListeningId(null);
+          await audio.play().catch(() => setListeningId(null));
+          return;
+        }
+      }
+      setListeningId(null);
+    } catch {
+      setListeningId(null);
+    }
+  }
+
+  async function handleToggleSaveToVault(field: FormField) {
+    const key = field.target_ref.trim().toLowerCase().replace(/\s+/g, "_");
+    const nextSaved = !saveToVaultMap[field.id];
+    setSavingVaultId(field.id);
+    try {
+      if (nextSaved) {
+        const res = await fetch(`${API_BASE_URL}/api/vault`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            entries: [{ key, label: field.label, value: String(field.value ?? "").trim() }],
+          }),
+        });
+        if (res.ok) {
+          setSaveToVaultMap((prev) => ({ ...prev, [field.id]: true }));
+        }
+      } else {
+        const res = await fetch(`${API_BASE_URL}/api/vault/${encodeURIComponent(key)}`, {
+          method: "DELETE",
+        });
+        if (res.ok || res.status === 404) {
+          setSaveToVaultMap((prev) => ({ ...prev, [field.id]: false }));
+        }
+      }
+    } finally {
+      setSavingVaultId(null);
     }
   }
 
@@ -442,7 +512,26 @@ export function ReviewPanel({
                       Explaining...
                     </span>
                   ) : (
-                    explanations[field.id] ?? field.explanation ?? "No explanation available."
+                    <>
+                      <p>{explanations[field.id] ?? field.explanation ?? "No explanation available."}</p>
+                      <button
+                        type="button"
+                        onClick={() => void handleListenExplanation(field.id)}
+                        className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-violet-500/30 bg-violet-500/15 px-2.5 py-0.5 text-[10px] font-medium text-violet-200 transition-colors hover:bg-violet-500/25"
+                      >
+                        {listeningId === field.id ? (
+                          <>
+                            <Square className="h-2.5 w-2.5 fill-current" />
+                            <span>Stop Audio</span>
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 className="h-3 w-3" />
+                            <span>Listen</span>
+                          </>
+                        )}
+                      </button>
+                    </>
                   )}
                 </div>
               )}
@@ -531,25 +620,25 @@ export function ReviewPanel({
                 )}
               </div>
 
-              {field.is_reusable && field.source !== "vault" && isFilled && (
+              {field.type !== "signature" && isFilled && (
                 <button
                   type="button"
-                  onClick={() =>
-                    setSaveToVaultMap((prev) => ({
-                      ...prev,
-                      [field.id]: !prev[field.id],
-                    }))
-                  }
-                  className={`mt-2 inline-flex items-center gap-1.5 text-[11px] transition-colors ${
+                  disabled={savingVaultId === field.id}
+                  onClick={() => void handleToggleSaveToVault(field)}
+                  className={`mt-2 inline-flex items-center gap-1.5 text-[11px] transition-colors disabled:opacity-50 ${
                     saveToVaultMap[field.id]
                       ? "text-emerald-300"
                       : "text-[#8E9299] hover:text-[#F5F5F7]"
                   }`}
                 >
-                  <BookmarkPlus className="h-3 w-3" />
+                  {savingVaultId === field.id ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <BookmarkPlus className="h-3 w-3" />
+                  )}
                   <span>
                     {saveToVaultMap[field.id]
-                      ? "Will save to Profile Vault on approve"
+                      ? "Saved to Profile Vault ✓"
                       : "Save to Profile Vault for future forms?"}
                   </span>
                 </button>

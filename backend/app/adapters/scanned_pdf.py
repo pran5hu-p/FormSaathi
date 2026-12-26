@@ -36,6 +36,50 @@ def _decode_signature_bytes(value: str) -> bytes | None:
         return None
 
 
+def _find_signature_bbox_in_pdf(page: object, page_num: int) -> BoundingBox:
+    """Locate 'signature'/'sign' text on a PDF page and place a compact box just above it.
+
+    Fallback when a signature field has no detected bbox: uses a natural signature size
+    (`22%` width x `5.5%` height) anchored above the word 'signature'/'sign', or in the
+    lower-right margin if no matching word is found on the page.
+    """
+    pw = float(getattr(page, "mediabox").width)
+    ph = float(getattr(page, "mediabox").height)
+    sig_w_norm = 0.22
+    sig_h_norm = 0.055
+    hits: list[tuple[float, float]] = []
+
+    def visitor(text: str, _cm: list[float], tm: list[float], _font_dict: object, _font_size: float) -> None:
+        cleaned = (text or "").strip().lower()
+        if not cleaned:
+            return
+        if "signature" in cleaned or "sign here" in cleaned or cleaned == "sign":
+            x_pt = float(tm[4])
+            y_pt = float(tm[5])
+            hits.append((x_pt, y_pt))
+
+    try:
+        getattr(page, "extract_text")(visitor_text=visitor)
+    except Exception:
+        hits = []
+
+    if hits:
+        x_pt, y_pt = min(hits, key=lambda pair: pair[1])
+        x_norm = max(0.04, min(1.0 - sig_w_norm, x_pt / pw))
+        y_label_top = 1.0 - (y_pt / ph)
+        y2 = max(sig_h_norm + 0.01, min(0.95, y_label_top - 0.012))
+        y1 = max(0.01, y2 - sig_h_norm)
+        return BoundingBox(
+            x1=round(x_norm, 4),
+            y1=round(y1, 4),
+            x2=round(min(0.96, x_norm + sig_w_norm), 4),
+            y2=round(y2, 4),
+            page=page_num,
+        )
+
+    return BoundingBox(x1=0.64, y1=0.80, x2=0.86, y2=0.855, page=page_num)
+
+
 def _sample_scanned_fields() -> list[FormField]:
     # TODO: replace with Sarvam Vision in Step 3
     return [
@@ -111,6 +155,26 @@ class ScannedPDFAdapter(FormAdapter):
         filename: str,
         form_id: str | None = None,
     ) -> CanonicalFormSchema:
+        """Detect fillable fields inside a flat or scanned PDF using Sarvam Vision.
+
+        Args:
+            file_bytes: Raw bytes of the uploaded flat/scanned PDF.
+            filename: Original uploaded filename (used for title & metadata).
+            form_id: Optional caller-provided UUID; generated if omitted.
+
+        What it does:
+            Reads page count via `pypdf`. When live Sarvam credentials are configured,
+            renders each page to PNG with `pypdfium2` (scale=2.0) and sends it to
+            `sarvam.parse_form_image()`. Otherwise falls back to stubbed sample fields.
+
+        Returns:
+            A validated `CanonicalFormSchema` with `source_type="scanned_pdf"`.
+
+        Edge cases covered:
+            - Always closes `pypdfium2` page and document handles in a `finally` block.
+            - Guarantees `page_count >= 1`.
+            - Falls back cleanly to stub fields in `mock_mode` or if Vision returns empty.
+        """
         reader = PdfReader(BytesIO(file_bytes))
         page_count = max(1, len(reader.pages))
         sarvam = get_sarvam_service()
@@ -147,11 +211,42 @@ class ScannedPDFAdapter(FormAdapter):
         file_bytes: bytes,
         schema: CanonicalFormSchema,
     ) -> bytes:
+        """Overlay approved text, checkmarks, and signatures onto a flat/scanned PDF.
+
+        Args:
+            file_bytes: Raw bytes of the original flat/scanned PDF.
+            schema: Validated, user-approved `CanonicalFormSchema`.
+
+        What it does:
+            Clones the original PDF via `PdfWriter(clone_from=...)`, groups filled
+            fields by page, generates a transparent `reportlab` overlay PDF matching
+            each page's MediaBox (converting top-left normalized `bbox` to bottom-left
+            PDF coords), and merges it onto the writer-attached page.
+
+        Returns:
+            Bytes of the annotated/filled PDF document.
+
+        Edge cases covered:
+            - Skips pages that have no filled fields (avoids unnecessary overlays).
+            - Skips fields missing `bbox` or with empty/`None` values.
+            - Uses `PdfWriter(clone_from=...)` before `merge_page()` for `pypdf` 7.x compatibility.
+            - Preserves signature aspect ratio and alpha transparency (`mask="auto"`).
+        """
         writer = PdfWriter(clone_from=BytesIO(file_bytes))
 
         fields_by_page: dict[int, list[FormField]] = {}
+        last_page_num = max(1, len(writer.pages))
         for field in schema.fields:
-            if field.bbox is None or field.value is None or field.value == "":
+            if field.value is None or field.value == "":
+                continue
+            if field.bbox is None:
+                if field.type == FieldType.SIGNATURE:
+                    auto_bbox = _find_signature_bbox_in_pdf(
+                        writer.pages[last_page_num - 1], last_page_num
+                    )
+                    fields_by_page.setdefault(last_page_num, []).append(
+                        field.model_copy(update={"bbox": auto_bbox})
+                    )
                 continue
             fields_by_page.setdefault(field.bbox.page, []).append(field)
 

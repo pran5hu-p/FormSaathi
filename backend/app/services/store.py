@@ -52,6 +52,15 @@ def _connect() -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
     count = conn.execute("SELECT COUNT(*) FROM vault_entries").fetchone()[0]
     if count == 0:
         now = datetime.now(timezone.utc).isoformat()
@@ -71,6 +80,26 @@ def save_form_record(
     file_bytes: bytes,
     schema: CanonicalFormSchema,
 ) -> Path:
+    """Persist an uploaded form file on disk and store its schema metadata in SQLite.
+
+    Args:
+        form_id: Unique UUID identifying the form session.
+        filename: Original uploaded filename.
+        content_type: MIME type (`application/pdf`, `image/png`, `image/jpeg`).
+        file_bytes: Raw bytes of the uploaded document.
+        schema: Initial normalized `CanonicalFormSchema`.
+
+    What it does:
+        Ensures storage directories exist, writes raw bytes to `backend/tmp/uploads/`,
+        and upserts the form record with serialized `schema_json` into `formsathi.db`.
+
+    Returns:
+        `Path` to the saved original file on disk.
+
+    Edge cases covered:
+        - Automatically creates missing `data/` and `tmp/uploads/` directories.
+        - Uses `.bin` extension fallback if filename has no suffix.
+    """
     _ensure_dirs()
     safe_ext = Path(filename).suffix.lower() or ".bin"
     stored_path = UPLOADS_DIR / f"{form_id}{safe_ext}"
@@ -134,6 +163,22 @@ def get_vault_map() -> dict[str, str]:
 
 
 def upsert_vault_entries(entries: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Insert or update reusable Profile Vault entries in SQLite.
+
+    Args:
+        entries: List of dicts containing `key`, optional `label`, and `value`.
+
+    What it does:
+        Normalizes keys (lowercase, underscores), derives a title-case label if missing,
+        and performs `ON CONFLICT(key) DO UPDATE` with a UTC timestamp.
+
+    Returns:
+        Full updated list of Vault entries sorted alphabetically by `label`.
+
+    Edge cases covered:
+        - Skips entries whose normalized `key` is empty.
+        - Trims leading/trailing whitespace from `key`, `label`, and `value`.
+    """
     now = datetime.now(timezone.utc).isoformat()
     with _connect() as conn:
         for entry in entries:
@@ -162,6 +207,37 @@ def delete_vault_entry(key: str) -> bool:
         cur = conn.execute("DELETE FROM vault_entries WHERE key = ?", (key,))
         conn.commit()
     return cur.rowcount > 0
+
+
+# --- User Settings ---
+
+
+def get_preferred_language() -> str:
+    """Return the user's saved preferred language code (defaults to 'hinglish')."""
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT value FROM user_settings WHERE key = 'preferred_language'"
+        ).fetchone()
+    return str(row["value"]) if row else "hinglish"
+
+
+def set_preferred_language(language_code: str) -> str:
+    """Persist the user's preferred explanation/reply language in SQLite."""
+    cleaned = language_code.strip() or "hinglish"
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO user_settings (key, value, updated_at)
+            VALUES ('preferred_language', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at
+            """,
+            (cleaned, now),
+        )
+        conn.commit()
+    return cleaned
 
 
 # --- Signature ---

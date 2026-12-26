@@ -107,6 +107,25 @@ def _extract_on_states(annot: DictionaryObject) -> list[str]:
 
 
 def _rect_to_bbox(rect: ArrayObject, mediabox: Any, page_num: int) -> BoundingBox | None:
+    """Convert a PDF `/Rect` (bottom-left points) to a normalized top-left `BoundingBox`.
+
+    Args:
+        rect: PDF widget `/Rect` array `[rx1, ry1, rx2, ry2]`.
+        mediabox: Page MediaBox object defining width, height, and origin.
+        page_num: 1-indexed page number.
+
+    What it does:
+        Translates bottom-left PDF coordinates to top-left origin and divides by
+        page width/height so frontend overlays align 1:1 with rendered previews.
+
+    Returns:
+        Normalized `BoundingBox` in `[0.0, 1.0]`, or None if invalid/degenerate.
+
+    Edge cases covered:
+        - Handles inverted rects (`rx1 > rx2` or `ry1 > ry2`) via `min`/`max`.
+        - Clamps out-of-bounds coords to `[0.0, 1.0]`.
+        - Returns None on zero-area pages/rects or malformed numeric values.
+    """
     try:
         rx1, ry1, rx2, ry2 = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
         mb_x1 = float(mediabox.left)
@@ -149,6 +168,22 @@ class AcroFormAdapter(FormAdapter):
 
     @staticmethod
     def can_handle(file_bytes: bytes) -> bool:
+        """Check whether a PDF contains interactive AcroForm fields.
+
+        Args:
+            file_bytes: Raw bytes of the uploaded PDF document.
+
+        What it does:
+            Delegates to `_has_acroform_fields` using `pypdf.PdfReader.get_fields()`.
+
+        Returns:
+            True if the PDF has at least one interactive form field, else False.
+
+        Edge cases covered:
+            - Corrupted/non-PDF bytes return False instead of raising.
+            - Flat/scanned PDFs with no interactive fields return False so they route
+              to `ScannedPDFAdapter`.
+        """
         return _has_acroform_fields(file_bytes)
 
     async def extract(
@@ -157,6 +192,30 @@ class AcroFormAdapter(FormAdapter):
         filename: str,
         form_id: str | None = None,
     ) -> CanonicalFormSchema:
+        """Extract interactive AcroForm widgets into a CanonicalFormSchema.
+
+        Args:
+            file_bytes: Raw bytes of an interactive fillable PDF.
+            filename: Original uploaded filename (used for title & metadata).
+            form_id: Optional caller-provided UUID; generated if omitted.
+
+        What it does:
+            Walks every page's `/Annots` for `/Widget` entries, resolves inherited
+            attributes (`/FT`, `/Ff`, `/V`) from `/Parent` dictionaries, groups radio
+            buttons with the same name into a single `RADIO` field with `options`,
+            normalizes `/Rect` widgets to top-left `0..1` `BoundingBox` coords, and
+            flags reusable personal fields (`is_reusable=True`).
+
+        Returns:
+            A validated `CanonicalFormSchema` with `source_type="acroform"`.
+
+        Edge cases covered:
+            - Skips pushbutton widgets (`/Ff` bit 17) and unnamed annotations.
+            - Deduplicates grouped radio button widgets across options.
+            - Guards against circular `/Parent` references.
+            - Clamps slightly out-of-bounds `/Rect` coords to `[0.0, 1.0]`.
+            - Infers `date` (`leave_from`, `leave_to`, `dob`) and `number` field types.
+        """
         reader = PdfReader(BytesIO(file_bytes))
         resolved_id = form_id or str(uuid4())
         fields: list[FormField] = []
@@ -261,6 +320,27 @@ class AcroFormAdapter(FormAdapter):
         file_bytes: bytes,
         schema: CanonicalFormSchema,
     ) -> bytes:
+        """Populate an AcroForm PDF with HITL-approved values from CanonicalFormSchema.
+
+        Args:
+            file_bytes: Raw bytes of the original uploaded PDF.
+            schema: Validated, user-approved `CanonicalFormSchema`.
+
+        What it does:
+            Clones the original PDF with `PdfWriter(clone_from=...)`, enables
+            `/NeedAppearances`, sets `/AS` and `/V` appearance states for checkboxes
+            and radio groups (writing `/V` on `/Parent` for radios), and updates text,
+            date, and number fields via `update_page_form_field_values()`.
+
+        Returns:
+            Bytes of the filled PDF document.
+
+        Edge cases covered:
+            - Uses each checkbox/radio widget's real `/AP /N` on-state (not hardcoded `/Yes`).
+            - Accepts truthy strings (`"yes"`, `"true"`, `"1"`, `"on"`, `"checked"`) for checkboxes.
+            - Skips signature widgets cleanly so PDF structure stays valid.
+            - Uses `auto_regenerate=False` for compatibility with `pypdf` 7.x.
+        """
         writer = PdfWriter(clone_from=BytesIO(file_bytes))
         writer.set_need_appearances_writer(True)
 

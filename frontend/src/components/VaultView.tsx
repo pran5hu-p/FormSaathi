@@ -5,6 +5,7 @@ import { motion } from "framer-motion";
 import { Loader2, Plus, Save, ShieldCheck, Trash2 } from "lucide-react";
 import {
   API_BASE_URL,
+  PREFERRED_LANGUAGE_OPTIONS,
   VaultListResponseSchema,
   type VaultEntry,
 } from "@/lib/schemas";
@@ -12,6 +13,7 @@ import {
 export function VaultView() {
   const [entries, setEntries] = useState<VaultEntry[]>([]);
   const [hasSignature, setHasSignature] = useState(false);
+  const [preferredLanguage, setPreferredLanguage] = useState("hinglish");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [newLabel, setNewLabel] = useState("");
@@ -27,6 +29,7 @@ export function VaultView() {
       if (parsed.success) {
         setEntries(parsed.data.entries);
         setHasSignature(parsed.data.has_signature);
+        setPreferredLanguage(parsed.data.preferred_language);
       }
     } finally {
       setLoading(false);
@@ -46,6 +49,7 @@ export function VaultView() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           entries: nextEntries.map(({ key, label, value }) => ({ key, label, value })),
+          preferred_language: preferredLanguage,
         }),
       });
       if (!res.ok) throw new Error("Failed to save Vault.");
@@ -87,6 +91,7 @@ export function VaultView() {
       if (parsed.success) {
         setEntries(parsed.data.entries);
         setHasSignature(parsed.data.has_signature);
+        setPreferredLanguage(parsed.data.preferred_language);
       }
     } catch {
       setStatusMsg("Could not delete entry.");
@@ -115,6 +120,26 @@ export function VaultView() {
         >
           {hasSignature ? "Signature Saved" : "No Signature Yet"}
         </span>
+      </div>
+
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-[#131416] p-3.5">
+        <div>
+          <p className="text-[13px] font-medium text-[#F5F5F7]">Preferred Language</p>
+          <p className="text-[11px] text-[#8E9299]">
+            Used for explanations, voice replies, and follow-up questions. Forms still fill in English unless you ask otherwise.
+          </p>
+        </div>
+        <select
+          value={preferredLanguage}
+          onChange={(e) => setPreferredLanguage(e.target.value)}
+          className="rounded-lg border border-white/[0.10] bg-[#1C1D20] px-3 py-1.5 text-[12px] text-[#F5F5F7] focus:border-white/[0.24] focus:outline-none"
+        >
+          {PREFERRED_LANGUAGE_OPTIONS.map((opt) => (
+            <option key={opt.code} value={opt.code}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
       </div>
 
       {/* Entries List */}

@@ -63,7 +63,25 @@ def _match_vault_value(field: FormField, vault: dict[str, str]) -> str | None:
 
 
 def apply_vault_fill(schema: CanonicalFormSchema) -> CanonicalFormSchema:
-    """Populate matching fields from the Profile Vault and attach saved signature."""
+    """Populate empty fields from the Profile Vault and attach any saved signature.
+
+    Args:
+        schema: Extracted `CanonicalFormSchema` prior to user review.
+
+    What it does:
+        Loads Profile Vault entries and the saved `signature.png` (if present). For
+        empty fields, attaches the signature data URL to `SIGNATURE` fields and matches
+        exact keys or synonyms (`_VAULT_SYNONYMS`) for `TEXT`/`DATE`/`NUMBER` fields.
+
+    Returns:
+        Updated copy of `CanonicalFormSchema` with matched fields marked `source="vault"`
+        and high confidence (`0.96` / `1.0`).
+
+    Edge cases covered:
+        - Preserves any field that already has a non-empty value.
+        - Avoids filling `Emergency Contact` with regular `phone` unless key matches exactly.
+        - Uses `model_copy` so the input schema is never mutated in place.
+    """
     vault = get_vault_map()
     sig_bytes = get_signature_png()
     sig_data_url = (
@@ -115,6 +133,25 @@ async def vault_fill_node(state: FormWorkflowState) -> dict:
 
 
 async def voice_extract_node(state: FormWorkflowState) -> dict:
+    """LangGraph node that extracts multiple fields from a transcript via Sarvam 105B.
+
+    Args:
+        state: Typed `FormWorkflowState` containing `schema`, `transcript`, and
+            `detected_language`.
+
+    What it does:
+        Skips LLM calls when `transcript` is empty (only computes `needs_followup`
+        for missing or low-confidence `< 0.75` fields). Otherwise invokes
+        `sarvam.extract_fields_from_text()` and applies updates to `CanonicalFormSchema`.
+
+    Returns:
+        Partial state dict with updated `schema`, `agent_reply`, and `needs_followup`.
+
+    Edge cases covered:
+        - Empty/whitespace transcripts do not waste an LLM call.
+        - Preserves `spoken_language` on the schema for regional TTS mirroring.
+        - Marks every extracted field with `source=FieldSource.VOICE` and `source_snippet`.
+    """
     transcript = state.get("transcript", "").strip()
     schema = state["schema"]
     if not transcript:
@@ -164,7 +201,21 @@ async def voice_extract_node(state: FormWorkflowState) -> dict:
 
 
 async def hitl_review_node(state: FormWorkflowState) -> dict:
-    """Mandatory HITL interrupt gate before generating any downloadable file."""
+    """Mandatory HITL interrupt gate before generating any downloadable file.
+
+    Args:
+        state: Typed `FormWorkflowState` holding the current `CanonicalFormSchema`.
+
+    What it does:
+        Calls LangGraph `interrupt(...)` to pause execution until the user explicitly
+        reviews and approves the form in the UI.
+
+    Returns:
+        Partial state dict `{"approved": bool(decision)}`.
+
+    Edge cases covered:
+        - Guarantees no file is ever auto-exported without explicit approval.
+    """
     decision = interrupt(
         {
             "form_id": state["schema"].form_id,

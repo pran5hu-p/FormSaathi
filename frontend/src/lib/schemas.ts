@@ -69,6 +69,8 @@ export const VoiceFillResponseSchema = z.object({
 export const ExplainFieldResponseSchema = z.object({
   field_id: z.string(),
   explanation: z.string(),
+  language_code: z.string().default("hinglish"),
+  audio_base64: z.string().nullable().default(null),
   mock_mode: z.boolean().default(false),
 });
 
@@ -82,7 +84,23 @@ export const VaultEntrySchema = z.object({
 export const VaultListResponseSchema = z.object({
   entries: z.array(VaultEntrySchema),
   has_signature: z.boolean(),
+  preferred_language: z.string().default("hinglish"),
 });
+
+export const PREFERRED_LANGUAGE_OPTIONS = [
+  { code: "hinglish", label: "Hinglish (Hindi in English script)" },
+  { code: "en-IN", label: "English (India)" },
+  { code: "hi-IN", label: "Hindi (हिन्दी)" },
+  { code: "bn-IN", label: "Bengali (বাংলা)" },
+  { code: "ta-IN", label: "Tamil (தமிழ்)" },
+  { code: "te-IN", label: "Telugu (తెలుగు)" },
+  { code: "mr-IN", label: "Marathi (मराठी)" },
+  { code: "gu-IN", label: "Gujarati (ગુજરાતી)" },
+  { code: "kn-IN", label: "Kannada (ಕನ್ನಡ)" },
+  { code: "ml-IN", label: "Malayalam (മലയാളം)" },
+  { code: "pa-IN", label: "Punjabi (ਪੰਜਾਬੀ)" },
+  { code: "od-IN", label: "Odia (ଓଡ଼ିଆ)" },
+] as const;
 
 export const SignatureStatusResponseSchema = z.object({
   has_signature: z.boolean(),

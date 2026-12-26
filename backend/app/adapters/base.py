@@ -13,7 +13,16 @@ class FormAdapter(ABC):
         filename: str,
         form_id: str | None = None,
     ) -> CanonicalFormSchema:
-        """Inspect an uploaded form and normalize it into CanonicalFormSchema."""
+        """Inspect an uploaded form and normalize it into CanonicalFormSchema.
+
+        Args:
+            file_bytes: Raw bytes of the uploaded form document (PDF or image).
+            filename: Original uploaded filename.
+            form_id: Optional caller-provided UUID for the form record.
+
+        Returns:
+            Adapter-agnostic `CanonicalFormSchema` with normalized `bbox` coords.
+        """
 
     @abstractmethod
     async def fill(
@@ -21,4 +30,12 @@ class FormAdapter(ABC):
         file_bytes: bytes,
         schema: CanonicalFormSchema,
     ) -> bytes:
-        """Render the validated, HITL-approved schema back onto the form document."""
+        """Render the validated, HITL-approved schema back onto the form document.
+
+        Args:
+            file_bytes: Raw bytes of the original uploaded form document.
+            schema: Validated, user-approved `CanonicalFormSchema`.
+
+        Returns:
+            Bytes of the filled PDF or annotated image ready for download.
+        """
