@@ -68,7 +68,8 @@ class FormRecord(Base):
     original_filename: Mapped[str] = mapped_column(String(512), nullable=False)
     content_type: Mapped[str] = mapped_column(String(128), nullable=False)
     source_type: Mapped[str] = mapped_column(String(64), nullable=False)
-    file_path: Mapped[str] = mapped_column(Text, nullable=False)
+    file_path: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    file_bytes: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     schema_json: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="in_review")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
@@ -125,6 +126,21 @@ async def init_db() -> None:
 
             await conn.run_sync(_migrate_legacy_sqlite)
         await conn.run_sync(Base.metadata.create_all)
+        # Ensure existing pre-History `forms` tables receive nullable `file_bytes`
+        if not is_postgres_url(DATABASE_URL):
+            def _ensure_sqlite_file_bytes(sync_conn) -> None:
+                cols = [
+                    row[1]
+                    for row in sync_conn.exec_driver_sql("PRAGMA table_info(forms)").fetchall()
+                ]
+                if cols and "file_bytes" not in cols:
+                    sync_conn.exec_driver_sql("ALTER TABLE forms ADD COLUMN file_bytes BLOB")
+
+            await conn.run_sync(_ensure_sqlite_file_bytes)
+        else:
+            await conn.exec_driver_sql(
+                "ALTER TABLE forms ADD COLUMN IF NOT EXISTS file_bytes BYTEA"
+            )
 
 
 async def close_db() -> None:

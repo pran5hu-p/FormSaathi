@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import delete, select
+from sqlalchemy.orm import defer
 
 from app.config import (
     DATA_DIR,
@@ -48,13 +49,8 @@ async def save_form_record(
     file_bytes: bytes,
     schema: CanonicalFormSchema,
     status: str = "in_review",
-) -> Path:
-    """Persist an uploaded form file on disk and store its user-scoped DB record."""
-    _ensure_dirs()
-    safe_ext = Path(filename).suffix.lower() or ".bin"
-    stored_path = UPLOADS_DIR / f"{user_id}_{form_id}{safe_ext}"
-    stored_path.write_bytes(file_bytes)
-
+) -> None:
+    """Persist an uploaded form's raw bytes and schema directly in the DB (Neon/SQLite)."""
     async with async_session_factory() as session:
         existing = (
             await session.execute(select(FormRecord).where(FormRecord.id == form_id))
@@ -67,7 +63,8 @@ async def save_form_record(
                     original_filename=filename,
                     content_type=content_type,
                     source_type=schema.source_type,
-                    file_path=str(stored_path),
+                    file_path="",
+                    file_bytes=file_bytes,
                     schema_json=schema.model_dump_json(),
                     status=status,
                 )
@@ -76,21 +73,28 @@ async def save_form_record(
             existing.original_filename = filename
             existing.content_type = content_type
             existing.source_type = schema.source_type
-            existing.file_path = str(stored_path)
+            existing.file_bytes = file_bytes
             existing.schema_json = schema.model_dump_json()
             existing.status = status
         await session.commit()
-    return stored_path
 
 
-async def get_form_record(form_id: str) -> dict[str, Any] | None:
+async def get_form_record(form_id: str, include_bytes: bool = True) -> dict[str, Any] | None:
     """Return a form record dict by ID (caller must verify `record['user_id']`)."""
+    stmt = select(FormRecord).where(FormRecord.id == form_id)
+    if not include_bytes:
+        stmt = stmt.options(defer(FormRecord.file_bytes))
     async with async_session_factory() as session:
-        row = (
-            await session.execute(select(FormRecord).where(FormRecord.id == form_id))
-        ).scalar_one_or_none()
+        row = (await session.execute(stmt)).scalar_one_or_none()
     if row is None:
         return None
+    raw_bytes: bytes | None = None
+    if include_bytes:
+        raw_bytes = bytes(row.file_bytes) if row.file_bytes is not None else None
+        if raw_bytes is None and row.file_path:
+            legacy_path = Path(row.file_path)
+            if legacy_path.exists():
+                raw_bytes = legacy_path.read_bytes()
     return {
         "form_id": row.id,
         "user_id": row.user_id,
@@ -98,10 +102,77 @@ async def get_form_record(form_id: str) -> dict[str, Any] | None:
         "content_type": row.content_type,
         "source_type": row.source_type,
         "file_path": row.file_path,
+        "file_bytes": raw_bytes,
         "schema_json": row.schema_json,
         "status": row.status,
         "created_at": row.created_at.isoformat(),
     }
+
+
+async def list_user_forms(user_id: str) -> list[dict[str, Any]]:
+    """List a user's forms (newest first) without loading binary `file_bytes` into RAM."""
+    async with async_session_factory() as session:
+        rows = (
+            await session.execute(
+                select(FormRecord)
+                .options(defer(FormRecord.file_bytes))
+                .where(FormRecord.user_id == user_id)
+                .order_by(FormRecord.created_at.desc())
+            )
+        ).scalars().all()
+
+    summaries: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            parsed = CanonicalFormSchema.model_validate_json(row.schema_json)
+            title = parsed.title
+            total = len(parsed.fields)
+            filled = sum(
+                1
+                for f in parsed.fields
+                if (f.value is True if f.type.value == "checkbox" else f.value is not None and str(f.value).strip() != "")
+            )
+        except Exception:
+            title = row.original_filename
+            total = 0
+            filled = 0
+        summaries.append(
+            {
+                "form_id": row.id,
+                "title": title,
+                "original_filename": row.original_filename,
+                "source_type": row.source_type,
+                "status": row.status,
+                "filled_count": filled,
+                "total_count": total,
+                "created_at": row.created_at.isoformat(),
+            }
+        )
+    return summaries
+
+
+async def delete_form_record(user_id: str, form_id: str) -> bool:
+    """Delete a single form row owned by `user_id` (and any legacy disk file)."""
+    async with async_session_factory() as session:
+        row = (
+            await session.execute(
+                select(FormRecord)
+                .options(defer(FormRecord.file_bytes))
+                .where(FormRecord.id == form_id, FormRecord.user_id == user_id)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return False
+        legacy_path = Path(row.file_path) if row.file_path else None
+        await session.delete(row)
+        await session.commit()
+
+    if legacy_path and legacy_path.exists():
+        try:
+            legacy_path.unlink()
+        except OSError:
+            pass
+    return True
 
 
 async def update_form_schema(

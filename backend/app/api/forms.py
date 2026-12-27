@@ -15,16 +15,19 @@ from pydantic import BaseModel, ConfigDict, Field
 import pypdfium2 as pdfium
 
 from app.adapters import AcroFormAdapter, FormAdapter, ImageFormAdapter, ScannedPDFAdapter
+from app.config import MAX_UPLOAD_BYTES, MAX_UPLOAD_MB
 from app.graph.workflow import get_form_workflow
 from app.schemas.form import CanonicalFormSchema, FieldSource, FieldType
 from app.services.auth import get_current_user
 from app.services.db import User
 from app.services.sarvam import _detect_language_mock, get_sarvam_service
 from app.services.store import (
+    delete_form_record,
     get_cached_explanation,
     get_form_record,
     get_preferred_language,
     get_signature_png,
+    list_user_forms,
     save_cached_explanation,
     save_form_record,
     update_form_schema,
@@ -82,6 +85,25 @@ class ApproveFormRequest(BaseModel):
     save_to_vault_field_ids: list[str] = Field(default_factory=list)
 
 
+class FormSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    form_id: str
+    title: str
+    original_filename: str
+    source_type: str
+    status: str
+    filled_count: int
+    total_count: int
+    created_at: str
+
+
+class FormListResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    forms: list[FormSummary]
+
+
 def _graph_config(user_id: str, form_id: str) -> dict:
     """Namespace LangGraph thread IDs strictly per user."""
     return {"configurable": {"thread_id": f"{user_id}:{form_id}"}}
@@ -109,8 +131,8 @@ def _guess_content_type(filename: str, fallback: str | None) -> str:
     return guessed or fallback or "application/octet-stream"
 
 
-async def _get_owned_form(form_id: str, user_id: str) -> dict:
-    record = await get_form_record(form_id)
+async def _get_owned_form(form_id: str, user_id: str, include_bytes: bool = True) -> dict:
+    record = await get_form_record(form_id, include_bytes=include_bytes)
     if record is None:
         raise HTTPException(status_code=404, detail="Form not found.")
     if record["user_id"] != user_id:
@@ -119,6 +141,76 @@ async def _get_owned_form(form_id: str, user_id: str) -> dict:
             detail="You do not have access to this form.",
         )
     return record
+
+
+async def _render_filled_bytes(record: dict, schema: CanonicalFormSchema, sig_bytes: bytes | None) -> bytes:
+    raw_bytes: bytes | None = record.get("file_bytes")
+    if not raw_bytes:
+        raise HTTPException(status_code=404, detail="Stored form file is missing.")
+    adapter = _select_adapter(record["source_type"])
+    if isinstance(adapter, AcroFormAdapter):
+        return await adapter.fill(raw_bytes, schema, signature_bytes=sig_bytes)
+    return await adapter.fill(raw_bytes, schema)
+
+
+@router.get("", response_model=FormListResponse)
+async def list_forms(
+    current_user: User = Depends(get_current_user),
+) -> FormListResponse:
+    """List the logged-in user's saved forms (metadata only, newest first)."""
+    items = await list_user_forms(current_user.id)
+    return FormListResponse(forms=[FormSummary(**item) for item in items])
+
+
+@router.get("/{form_id}", response_model=ExtractFormResponse)
+async def get_form_detail(
+    form_id: str,
+    current_user: User = Depends(get_current_user),
+) -> ExtractFormResponse:
+    """Load one saved form so the user can reopen or resume editing it."""
+    record = await _get_owned_form(form_id, current_user.id, include_bytes=False)
+    schema = CanonicalFormSchema.model_validate_json(record["schema_json"])
+    return ExtractFormResponse(
+        form_id=form_id,
+        schema_data=schema,
+        preview_url=f"/api/forms/{form_id}/preview?page=1",
+    )
+
+
+@router.get("/{form_id}/download")
+async def download_saved_form(
+    form_id: str,
+    current_user: User = Depends(get_current_user),
+) -> Response:
+    """Regenerate and download a filled form directly from DB `file_bytes` + `schema_json`."""
+    record = await _get_owned_form(form_id, current_user.id, include_bytes=True)
+    schema = CanonicalFormSchema.model_validate_json(record["schema_json"])
+    sig_bytes = await get_signature_png(current_user.id)
+    try:
+        filled_bytes = await _render_filled_bytes(record, schema, sig_bytes)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to regenerate form: {exc}") from exc
+
+    orig_path = Path(record["filename"])
+    out_filename = f"filled_{orig_path.stem}{orig_path.suffix}"
+    return Response(
+        content=filled_bytes,
+        media_type=record["content_type"],
+        headers={"Content-Disposition": f'attachment; filename="{out_filename}"'},
+    )
+
+
+@router.delete("/{form_id}")
+async def delete_form(
+    form_id: str,
+    current_user: User = Depends(get_current_user),
+) -> dict[str, str]:
+    """Delete one form row owned by the logged-in user (frees DB storage)."""
+    await _get_owned_form(form_id, current_user.id, include_bytes=False)
+    await delete_form_record(current_user.id, form_id)
+    return {"status": "deleted"}
 
 
 @router.post("/extract", response_model=ExtractFormResponse)
@@ -139,6 +231,11 @@ async def extract_form(
     file_bytes = await file.read()
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(file_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"File exceeds the {MAX_UPLOAD_MB} MB upload limit.",
+        )
 
     form_id = str(uuid4())
     content_type = _guess_content_type(filename, file.content_type)
@@ -191,13 +288,13 @@ async def get_original_form(
     form_id: str,
     current_user: User = Depends(get_current_user),
 ) -> Response:
-    """Stream the original uploaded PDF or image (owner only)."""
-    record = await _get_owned_form(form_id, current_user.id)
-    file_path = Path(record["file_path"])
-    if not file_path.exists():
+    """Stream the original uploaded PDF or image from the DB (owner only)."""
+    record = await _get_owned_form(form_id, current_user.id, include_bytes=True)
+    raw_bytes: bytes | None = record.get("file_bytes")
+    if not raw_bytes:
         raise HTTPException(status_code=404, detail="Original file is missing.")
     return Response(
-        content=file_path.read_bytes(),
+        content=raw_bytes,
         media_type=record["content_type"],
         headers={"Content-Disposition": f'inline; filename="{record["filename"]}"'},
     )
@@ -210,12 +307,10 @@ async def get_form_preview(
     current_user: User = Depends(get_current_user),
 ) -> Response:
     """Render a crisp PNG preview for exact 1:1 normalized bbox overlays (owner only)."""
-    record = await _get_owned_form(form_id, current_user.id)
-    file_path = Path(record["file_path"])
-    if not file_path.exists():
+    record = await _get_owned_form(form_id, current_user.id, include_bytes=True)
+    raw_bytes: bytes | None = record.get("file_bytes")
+    if not raw_bytes:
         raise HTTPException(status_code=404, detail="Original file is missing.")
-
-    raw_bytes = file_path.read_bytes()
     if record["content_type"] != "application/pdf":
         return Response(content=raw_bytes, media_type=record["content_type"])
 
@@ -246,7 +341,7 @@ async def voice_fill_form(
     current_user: User = Depends(get_current_user),
 ) -> VoiceFillResponse:
     """One-Shot Ramble Mode: Saaras v4 STT -> Sarvam 105B -> Bulbul TTS (owner only)."""
-    record = await _get_owned_form(form_id, current_user.id)
+    record = await _get_owned_form(form_id, current_user.id, include_bytes=False)
     schema = CanonicalFormSchema.model_validate_json(record["schema_json"])
     sarvam = get_sarvam_service()
 
@@ -314,7 +409,7 @@ async def explain_form_field(
     current_user: User = Depends(get_current_user),
 ) -> ExplainFieldResponse:
     """Explain a bureaucratic form field using global cache + Sarvam 105B (owner only)."""
-    record = await _get_owned_form(form_id, current_user.id)
+    record = await _get_owned_form(form_id, current_user.id, include_bytes=False)
     schema = CanonicalFormSchema.model_validate_json(record["schema_json"])
     target = next((f for f in schema.fields if f.id == payload.field_id), None)
     if target is None:
@@ -364,9 +459,8 @@ async def approve_and_fill_form(
     current_user: User = Depends(get_current_user),
 ) -> Response:
     """HITL Gate: save opted-in Vault entries, stamp user's signature, resume graph, return file."""
-    record = await _get_owned_form(form_id, current_user.id)
-    file_path = Path(record["file_path"])
-    if not file_path.exists():
+    record = await _get_owned_form(form_id, current_user.id, include_bytes=True)
+    if not record.get("file_bytes"):
         raise HTTPException(status_code=404, detail="Original file is missing.")
 
     schema = payload.schema_data
@@ -419,14 +513,10 @@ async def approve_and_fill_form(
         )
         schema = resumed_state["schema"]
 
-    adapter = _select_adapter(record["source_type"])
     try:
-        if isinstance(adapter, AcroFormAdapter):
-            filled_bytes = await adapter.fill(
-                file_path.read_bytes(), schema, signature_bytes=sig_bytes
-            )
-        else:
-            filled_bytes = await adapter.fill(file_path.read_bytes(), schema)
+        filled_bytes = await _render_filled_bytes(record, schema, sig_bytes)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to fill form: {exc}") from exc
 

@@ -24,6 +24,8 @@ DATA_DIR = Path(os.getenv("DATA_DIR", str(BACKEND_ROOT / "data"))).resolve()
 UPLOADS_DIR = DATA_DIR / "uploads"
 TTS_CACHE_DIR = DATA_DIR / "tts_cache"
 TTS_CACHE_MAX_FILES = 50
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "10"))
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 
 
 def normalize_async_database_url(raw_url: str) -> tuple[str, dict]:

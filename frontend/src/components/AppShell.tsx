@@ -14,15 +14,17 @@ import {
 } from "@/lib/schemas";
 import { AuthView } from "./AuthView";
 import { DocumentViewer } from "./DocumentViewer";
+import { HistoryView } from "./HistoryView";
 import { ReviewPanel } from "./ReviewPanel";
 import { SignaturePadView } from "./SignaturePadView";
 import { VaultView } from "./VaultView";
 
-type NavTab = "forms" | "vault" | "signature";
+type NavTab = "forms" | "history" | "vault" | "signature";
 type BackendStatus = "checking" | "online" | "offline";
 
 const TABS: { id: NavTab; label: string }[] = [
   { id: "forms", label: "Forms" },
+  { id: "history", label: "History" },
   { id: "vault", label: "Vault" },
   { id: "signature", label: "Signature" },
 ];
@@ -449,7 +451,28 @@ export function AppShell() {
         </div>
 
         <AnimatePresence mode="wait">
-          {activeTab === "vault" ? (
+          {activeTab === "history" ? (
+            <motion.div
+              key="history"
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+              className="w-full flex-1 px-6 py-10"
+            >
+              <HistoryView
+                key={user.id}
+                onOpenForm={(loadedSchema) => {
+                  setForm(loadedSchema);
+                  setActivePage(1);
+                  setHoveredFieldId(null);
+                  setFocusedFieldId(null);
+                  setErrorMessage(null);
+                  setActiveTab("forms");
+                }}
+              />
+            </motion.div>
+          ) : activeTab === "vault" ? (
             <motion.div
               key="vault"
               initial={{ opacity: 0, y: 6 }}

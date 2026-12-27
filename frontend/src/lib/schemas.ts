@@ -120,6 +120,22 @@ export const AuthResponseSchema = z.object({
   token_type: z.string().default("bearer"),
 });
 
+export const FormSummarySchema = z.object({
+  form_id: z.string().min(1),
+  title: z.string().min(1),
+  original_filename: z.string().min(1),
+  source_type: z.string().min(1),
+  status: z.string().min(1),
+  filled_count: z.number().int().min(0),
+  total_count: z.number().int().min(0),
+  created_at: z.string().min(1),
+});
+
+export const FormListResponseSchema = z.object({
+  forms: z.array(FormSummarySchema),
+});
+
+export type FormSummary = z.infer<typeof FormSummarySchema>;
 export type UserPublic = z.infer<typeof UserPublicSchema>;
 export type FieldSource = z.infer<typeof FieldSourceSchema>;
 export type FormField = z.infer<typeof FormFieldSchema>;
