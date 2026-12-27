@@ -208,21 +208,27 @@ async def hitl_review_node(state: FormWorkflowState) -> dict:
 
     What it does:
         Calls LangGraph `interrupt(...)` to pause execution until the user explicitly
-        reviews and approves the form in the UI.
+        reviews and approves the form in the UI. When resumed via
+        `Command(resume=approved_schema)`, stores the approved schema into state.
 
     Returns:
-        Partial state dict `{"approved": bool(decision)}`.
+        Partial state dict with `approved` and (when provided) the approved `schema`.
 
     Edge cases covered:
+        - Accepts `CanonicalFormSchema`, a schema dict, or a boolean resume payload.
         - Guarantees no file is ever auto-exported without explicit approval.
     """
-    decision = interrupt(
+    resumed = interrupt(
         {
             "form_id": state["schema"].form_id,
             "message": "Please review and approve all fields before downloading.",
         }
     )
-    return {"approved": bool(decision)}
+    if isinstance(resumed, CanonicalFormSchema):
+        return {"schema": resumed, "approved": True}
+    if isinstance(resumed, dict):
+        return {"schema": CanonicalFormSchema.model_validate(resumed), "approved": True}
+    return {"approved": bool(resumed)}
 
 
 async def fill_output_node(state: FormWorkflowState) -> dict:

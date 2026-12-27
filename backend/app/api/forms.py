@@ -6,11 +6,12 @@ from uuid import uuid4
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
+from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
 import pypdfium2 as pdfium
 
 from app.adapters import AcroFormAdapter, FormAdapter, ImageFormAdapter, ScannedPDFAdapter
-from app.graph.workflow import apply_vault_fill, voice_extract_node
+from app.graph.workflow import form_workflow
 from app.schemas.form import CanonicalFormSchema, FieldSource, FieldType
 from app.services.sarvam import _detect_language_mock, get_sarvam_service
 from app.services.store import (
@@ -70,6 +71,10 @@ class ApproveFormRequest(BaseModel):
 
     schema_data: CanonicalFormSchema
     save_to_vault_field_ids: list[str] = Field(default_factory=list)
+
+
+def _graph_config(form_id: str) -> dict:
+    return {"configurable": {"thread_id": form_id}}
 
 
 def _select_adapter(source_type: str) -> FormAdapter:
@@ -140,7 +145,18 @@ async def extract_form(file: UploadFile = File(...)) -> ExtractFormResponse:
             adapter = ImageFormAdapter()
 
         raw_schema = await adapter.extract(file_bytes, filename, form_id=form_id)
-        schema = apply_vault_fill(raw_schema)
+        graph_state = await form_workflow.ainvoke(
+            {
+                "schema": raw_schema,
+                "transcript": "",
+                "detected_language": "",
+                "agent_reply": "",
+                "needs_followup": False,
+                "approved": False,
+            },
+            config=_graph_config(form_id),
+        )
+        schema: CanonicalFormSchema = graph_state["schema"]
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Failed to parse form: {exc}") from exc
 
@@ -277,7 +293,7 @@ async def voice_fill_form(
             detail="Provide either an audio file or a text transcript.",
         )
 
-    result_state = await voice_extract_node(
+    result_state = await form_workflow.ainvoke(
         {
             "schema": schema,
             "transcript": spoken_text,
@@ -285,7 +301,8 @@ async def voice_fill_form(
             "agent_reply": "",
             "needs_followup": False,
             "approved": False,
-        }
+        },
+        config=_graph_config(form_id),
     )
     updated_schema: CanonicalFormSchema = result_state["schema"]
     final_lang = updated_schema.spoken_language or lang_code or "en-IN"
@@ -436,6 +453,16 @@ async def approve_and_fill_form(form_id: str, payload: ApproveFormRequest) -> Re
             else:
                 patched_fields.append(field)
         schema = schema.model_copy(update={"fields": patched_fields})
+
+    # Resume the paused LangGraph HITL interrupt() gate with the approved schema
+    config = _graph_config(form_id)
+    snapshot = await form_workflow.aget_state(config)
+    if snapshot.next:
+        resumed_state = await form_workflow.ainvoke(
+            Command(resume=schema),
+            config=config,
+        )
+        schema = resumed_state["schema"]
 
     adapter = _select_adapter(record["source_type"])
     try:
