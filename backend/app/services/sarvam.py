@@ -764,7 +764,7 @@ class SarvamService:
                     user_prompt,
                     temperature=0.3,
                     max_tokens=max_tokens,
-                    reasoning_effort="low",
+                    reasoning_effort="none",
                 )
                 return text.strip()
             except TruncatedLLMResponseError:

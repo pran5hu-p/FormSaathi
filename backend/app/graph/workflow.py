@@ -7,15 +7,37 @@ LangGraph operates strictly on CanonicalFormSchema — never raw PDF/image bytes
 from __future__ import annotations
 
 import base64
-from typing import TypedDict
+from pathlib import Path
+from typing import Any, TypedDict
 
-from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from app.schemas.form import CanonicalFormSchema, FieldSource, FieldType, FormField
+from app.schemas.form import (
+    BoundingBox,
+    CanonicalFormSchema,
+    FieldSource,
+    FieldType,
+    FormField,
+)
 from app.services.sarvam import get_sarvam_service
 from app.services.store import get_signature_png, get_vault_map
+
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
+CHECKPOINT_DB_PATH = BACKEND_ROOT / "data" / "langgraph_checkpoints.sqlite"
+
+ALLOWED_MSGPACK_MODULES = [
+    ("app.schemas.form", "BoundingBox"),
+    ("app.schemas.form", "CanonicalFormSchema"),
+    ("app.schemas.form", "FieldSource"),
+    ("app.schemas.form", "FieldType"),
+    ("app.schemas.form", "FormField"),
+]
+
+_saver_cm: Any | None = None
+_compiled_workflow: Any | None = None
 
 
 class FormWorkflowState(TypedDict):
@@ -235,7 +257,8 @@ async def fill_output_node(state: FormWorkflowState) -> dict:
     return {"approved": state.get("approved", True)}
 
 
-def build_form_workflow():
+def build_form_workflow(checkpointer: Any):
+    """Compile the FormSathi LangGraph StateGraph with the supplied checkpointer."""
     graph = StateGraph(FormWorkflowState)
     graph.add_node("vault_fill", vault_fill_node)
     graph.add_node("voice_extract", voice_extract_node)
@@ -248,7 +271,38 @@ def build_form_workflow():
     graph.add_edge("hitl_review", "fill_output")
     graph.add_edge("fill_output", END)
 
-    return graph.compile(checkpointer=MemorySaver())
+    return graph.compile(checkpointer=checkpointer)
 
 
-form_workflow = build_form_workflow()
+async def init_form_workflow() -> Any:
+    """Open AsyncSqliteSaver checkpoint DB and compile the workflow (FastAPI startup)."""
+    global _saver_cm, _compiled_workflow
+    if _compiled_workflow is not None:
+        return _compiled_workflow
+
+    CHECKPOINT_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _saver_cm = AsyncSqliteSaver.from_conn_string(str(CHECKPOINT_DB_PATH))
+    saver = await _saver_cm.__aenter__()
+    saver.serde = JsonPlusSerializer(allowed_msgpack_modules=ALLOWED_MSGPACK_MODULES)
+    await saver.setup()
+    _compiled_workflow = build_form_workflow(saver)
+    return _compiled_workflow
+
+
+async def close_form_workflow() -> None:
+    """Close AsyncSqliteSaver connection cleanly (FastAPI shutdown)."""
+    global _saver_cm, _compiled_workflow
+    cm = _saver_cm
+    _saver_cm = None
+    _compiled_workflow = None
+    if cm is not None:
+        await cm.__aexit__(None, None, None)
+
+
+def get_form_workflow() -> Any:
+    """Return the active compiled LangGraph workflow initialized during lifespan."""
+    if _compiled_workflow is None:
+        raise RuntimeError(
+            "FormSathi LangGraph workflow is not initialized. Ensure FastAPI lifespan ran."
+        )
+    return _compiled_workflow

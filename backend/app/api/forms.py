@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import pypdfium2 as pdfium
 
 from app.adapters import AcroFormAdapter, FormAdapter, ImageFormAdapter, ScannedPDFAdapter
-from app.graph.workflow import form_workflow
+from app.graph.workflow import get_form_workflow
 from app.schemas.form import CanonicalFormSchema, FieldSource, FieldType
 from app.services.sarvam import _detect_language_mock, get_sarvam_service
 from app.services.store import (
@@ -145,7 +145,7 @@ async def extract_form(file: UploadFile = File(...)) -> ExtractFormResponse:
             adapter = ImageFormAdapter()
 
         raw_schema = await adapter.extract(file_bytes, filename, form_id=form_id)
-        graph_state = await form_workflow.ainvoke(
+        graph_state = await get_form_workflow().ainvoke(
             {
                 "schema": raw_schema,
                 "transcript": "",
@@ -293,7 +293,7 @@ async def voice_fill_form(
             detail="Provide either an audio file or a text transcript.",
         )
 
-    result_state = await form_workflow.ainvoke(
+    result_state = await get_form_workflow().ainvoke(
         {
             "schema": schema,
             "transcript": spoken_text,
@@ -456,9 +456,10 @@ async def approve_and_fill_form(form_id: str, payload: ApproveFormRequest) -> Re
 
     # Resume the paused LangGraph HITL interrupt() gate with the approved schema
     config = _graph_config(form_id)
-    snapshot = await form_workflow.aget_state(config)
+    workflow = get_form_workflow()
+    snapshot = await workflow.aget_state(config)
     if snapshot.next:
-        resumed_state = await form_workflow.ainvoke(
+        resumed_state = await workflow.ainvoke(
             Command(resume=schema),
             config=config,
         )
