@@ -15,9 +15,11 @@ from app.graph.workflow import get_form_workflow
 from app.schemas.form import CanonicalFormSchema, FieldSource, FieldType
 from app.services.sarvam import _detect_language_mock, get_sarvam_service
 from app.services.store import (
+    get_cached_explanation,
     get_form_record,
     get_preferred_language,
     get_signature_png,
+    save_cached_explanation,
     save_form_record,
     update_form_schema,
     upsert_vault_entries,
@@ -64,6 +66,7 @@ class ExplainFieldResponse(BaseModel):
     language_code: str = "hinglish"
     audio_base64: str | None = None
     mock_mode: bool = False
+    cached: bool = False
 
 
 class ApproveFormRequest(BaseModel):
@@ -248,6 +251,7 @@ async def voice_fill_form(
     form_id: str,
     audio: UploadFile | None = File(default=None),
     transcript: str | None = Form(default=None),
+    include_audio: bool = Form(default=True),
 ) -> VoiceFillResponse:
     """One-Shot Ramble Mode: Saaras v4 STT -> Sarvam 105B extraction -> Bulbul TTS reply.
 
@@ -308,8 +312,11 @@ async def voice_fill_form(
     final_lang = updated_schema.spoken_language or lang_code or "en-IN"
     agent_reply = result_state.get("agent_reply") or "Updated your form fields."
 
-    tts_bytes = await sarvam.synthesize_speech(agent_reply, language_code=final_lang)
-    audio_b64 = base64.b64encode(tts_bytes).decode("ascii") if tts_bytes else None
+    if include_audio:
+        tts_bytes = await sarvam.synthesize_speech(agent_reply, language_code=final_lang)
+        audio_b64 = base64.b64encode(tts_bytes).decode("ascii") if tts_bytes else None
+    else:
+        audio_b64 = None
 
     update_form_schema(form_id, updated_schema)
     return VoiceFillResponse(
@@ -357,12 +364,22 @@ async def explain_form_field(
     sarvam = get_sarvam_service()
     # Language precedence: explicit request -> last language spoken on this form -> Vault default
     target_lang = payload.language or schema.spoken_language or get_preferred_language()
-    explanation = await sarvam.explain_field(
-        field_label=target.label,
-        field_type=target.type.value,
-        context_hint=schema.title,
-        language_code=target_lang,
-    )
+
+    cached_text = get_cached_explanation(target.label, target_lang)
+    if cached_text is not None:
+        explanation = cached_text
+        is_cached = True
+    else:
+        explanation, used_fallback = await sarvam.explain_field_with_meta(
+            field_label=target.label,
+            field_type=target.type.value,
+            context_hint=schema.title,
+            language_code=target_lang,
+        )
+        is_cached = False
+        if not used_fallback and not sarvam.mock_mode:
+            save_cached_explanation(target.label, target_lang, explanation)
+
     audio_b64: str | None = None
     if payload.with_audio:
         tts_bytes = await sarvam.synthesize_speech(explanation, language_code=target_lang)
@@ -374,6 +391,7 @@ async def explain_form_field(
         language_code=target_lang,
         audio_base64=audio_b64,
         mock_mode=sarvam.mock_mode,
+        cached=is_cached,
     )
 
 

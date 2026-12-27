@@ -79,6 +79,7 @@ export function ReviewPanel({
   const [listeningId, setListeningId] = useState<string | null>(null);
   const [openHintId, setOpenHintId] = useState<string | null>(null);
   const explainAudioRef = useRef<HTMLAudioElement | null>(null);
+  const explainAudioCacheRef = useRef<Record<string, string>>({});
 
   const [isRecording, setIsRecording] = useState(false);
   const [isProcessingVoice, setIsProcessingVoice] = useState(false);
@@ -99,6 +100,7 @@ export function ReviewPanel({
 
   async function submitVoicePayload(body: FormData) {
     if (!form) return;
+    body.set("include_audio", isMuted ? "false" : "true");
     setVoiceError(null);
     setIsProcessingVoice(true);
     try {
@@ -207,6 +209,19 @@ export function ReviewPanel({
     }
     if (loadingAudioId === fieldId) return;
 
+    // Play instantly from in-memory cache on repeat clicks
+    const cachedB64 = explainAudioCacheRef.current[fieldId];
+    if (cachedB64) {
+      if (explainAudioRef.current) explainAudioRef.current.pause();
+      const audio = new Audio(`data:audio/wav;base64,${cachedB64}`);
+      explainAudioRef.current = audio;
+      audio.onended = () => setListeningId(null);
+      audio.onerror = () => setListeningId(null);
+      setListeningId(fieldId);
+      await audio.play().catch(() => setListeningId(null));
+      return;
+    }
+
     setLoadingAudioId(fieldId);
     try {
       const res = await fetch(`${API_BASE_URL}/api/forms/${form.form_id}/explain-field`, {
@@ -219,6 +234,7 @@ export function ReviewPanel({
       if (parsed.success) {
         setExplanations((prev) => ({ ...prev, [fieldId]: parsed.data.explanation }));
         if (parsed.data.audio_base64) {
+          explainAudioCacheRef.current[fieldId] = parsed.data.audio_base64;
           if (explainAudioRef.current) explainAudioRef.current.pause();
           const audio = new Audio(`data:audio/wav;base64,${parsed.data.audio_base64}`);
           explainAudioRef.current = audio;

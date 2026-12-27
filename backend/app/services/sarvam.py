@@ -30,6 +30,7 @@ from app.schemas.form import (
     FieldType,
     FormField,
 )
+from app.services.store import get_cached_tts_audio, save_cached_tts_audio
 
 logger = logging.getLogger(__name__)
 
@@ -612,16 +613,54 @@ class SarvamService:
         if self.mock_mode:
             return _mock_ramble_extract(transcript, schema, lang)
 
-        # Compact field descriptors (omit unchanged noise on large 25+ field forms)
+        # Slim field descriptors for /voice:
+        # - Never send SIGNATURE fields (voice cannot fill signatures).
+        # - On forms with <=15 non-signature fields, send all with compact `current_value`
+        #   so implicit overwrites (e.g. "emergency contact 9876... daal do") work seamlessly.
+        # - On >15 field forms, send ONLY empty or low-confidence (<0.75) fields unless
+        #   correction/update intent is detected, shrinking input tokens & latency.
+        has_correction_intent = bool(
+            re.search(
+                r"\b(change|update|nahi|instead|actually|sorry|galat|correct|replace|edit|badal|wrong|fix|kar\s+do)\b",
+                transcript.lower(),
+            )
+        )
+        non_sig_fields = [f for f in schema.fields if f.type != FieldType.SIGNATURE]
+        include_filled = has_correction_intent or len(non_sig_fields) <= 15
+        candidate_fields = (
+            non_sig_fields
+            if include_filled
+            else [
+                f
+                for f in non_sig_fields
+                if f.value is None or str(f.value).strip() == "" or f.confidence < 0.75
+            ]
+        )
+        # Fallback if every field is filled & high-confidence (still let user confirm/update)
+        if not candidate_fields:
+            candidate_fields = non_sig_fields
+
         fields_desc = [
             {
                 "field_id": f.id,
                 "label": f.label,
                 "type": f.type.value,
                 **({"options": f.options} if f.options else {}),
+                **(
+                    {"current_value": f.value}
+                    if include_filled and f.value is not None and str(f.value).strip() != ""
+                    else {}
+                ),
             }
-            for f in schema.fields
+            for f in candidate_fields
         ]
+        # Only pass vault hints that are not already filled on the form
+        already_filled_keys = {
+            f.target_ref.lower().replace(" ", "_")
+            for f in non_sig_fields
+            if f.value is not None and str(f.value).strip() != ""
+        }
+        slim_vault = {k: v for k, v in vault_data.items() if k.lower() not in already_filled_keys}
         today = date.today()
         system_prompt = (
             "You are FormSathi's strict form-filling extraction engine. "
@@ -653,7 +692,7 @@ class SarvamService:
                 "today_weekday": today.strftime("%A"),
                 "reply_language": reply_label,
                 "transcript": transcript,
-                "vault_hints": vault_data,
+                "vault_hints": slim_vault,
                 "form_fields": fields_desc,
             },
             ensure_ascii=False,
@@ -714,36 +753,20 @@ class SarvamService:
         fallback.used_fallback = True
         return fallback
 
-    async def explain_field(
+    async def explain_field_with_meta(
         self,
         field_label: str,
         field_type: str,
         context_hint: str = "",
         language_code: str | None = None,
-    ) -> str:
-        """Explain bureaucratic form jargon in the user's preferred language via Sarvam 105B.
-
-        Args:
-            field_label: Human-readable field label (e.g., `"MICR Code"`).
-            field_type: Canonical field type string (`"text"`, `"number"`, etc.).
-            context_hint: Form title for additional context.
-            language_code: Preferred language code (e.g., `"hinglish"`, `"en-IN"`, `"ta-IN"`).
-
-        What it does:
-            Prompts `sarvam-105b` (`reasoning_effort="low"`, `max_tokens=2048`) to
-            explain what the field means and where to find it in 2 short sentences in
-            the user's chosen language. Retries once with doubled tokens if truncated.
+    ) -> tuple[str, bool]:
+        """Explain bureaucratic form jargon and report whether fallback text was used.
 
         Returns:
-            Explanation string in the requested language.
-
-        Edge cases covered:
-            - Defaults to `"hinglish"` when `language_code` is missing or unknown.
-            - In `mock_mode` or on API failure, falls back to `_JargonDictionary.lookup()`.
-            - Bumps `max_tokens` once if the initial response is truncated.
+            Tuple `(explanation, used_fallback)` so callers never cache mock/fallback text.
         """
         if self.mock_mode:
-            return _JargonDictionary.lookup(field_label, field_type)
+            return _JargonDictionary.lookup(field_label, field_type), True
 
         lang_label, _ = resolve_language(language_code)
         system_prompt = (
@@ -766,7 +789,7 @@ class SarvamService:
                     max_tokens=max_tokens,
                     reasoning_effort="none",
                 )
-                return text.strip()
+                return text.strip(), False
             except TruncatedLLMResponseError:
                 max_tokens = min(MAX_TOKEN_CAP, max_tokens * 2)
                 logger.warning(
@@ -777,7 +800,23 @@ class SarvamService:
                 )
             except Exception:
                 break
-        return _JargonDictionary.lookup(field_label, field_type)
+        return _JargonDictionary.lookup(field_label, field_type), True
+
+    async def explain_field(
+        self,
+        field_label: str,
+        field_type: str,
+        context_hint: str = "",
+        language_code: str | None = None,
+    ) -> str:
+        """Explain bureaucratic form jargon in the user's preferred language via Sarvam 105B."""
+        explanation, _ = await self.explain_field_with_meta(
+            field_label=field_label,
+            field_type=field_type,
+            context_hint=context_hint,
+            language_code=language_code,
+        )
+        return explanation
 
     async def synthesize_speech(
         self,
@@ -805,14 +844,20 @@ class SarvamService:
         if self.mock_mode or not text.strip():
             return None
 
+        text_slice = text.strip()[:2400]
         _, tts_lang = resolve_language(language_code)
+
+        cached_wav = get_cached_tts_audio(text_slice, tts_lang)
+        if cached_wav is not None:
+            return cached_wav
+
         try:
             async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
                 resp = await client.post(
                     f"{SARVAM_BASE_URL}/text-to-speech",
                     headers=self._headers(json_content=True),
                     json={
-                        "text": text[:2400],
+                        "text": text_slice,
                         "target_language_code": tts_lang,
                         "model": "bulbul:v4-flash",
                         "speaker": "ishita_enhi_companion",
@@ -824,7 +869,9 @@ class SarvamService:
                 data = resp.json()
                 audios = data.get("audios") or []
                 if audios:
-                    return base64.b64decode(audios[0])
+                    wav_bytes = base64.b64decode(audios[0])
+                    save_cached_tts_audio(text_slice, tts_lang, wav_bytes)
+                    return wav_bytes
         except Exception:
             return None
         return None

@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -10,6 +11,8 @@ DATA_DIR = BACKEND_ROOT / "data"
 UPLOADS_DIR = BACKEND_ROOT / "tmp" / "uploads"
 DB_PATH = DATA_DIR / "formsathi.db"
 SIGNATURE_PATH = DATA_DIR / "signature.png"
+TTS_CACHE_DIR = DATA_DIR / "tts_cache"
+TTS_CACHE_MAX_FILES = 50
 
 _STARTER_VAULT: list[tuple[str, str, str]] = [
     ("full_name", "Full Name", "Aarav Sharma"),
@@ -58,6 +61,17 @@ def _connect() -> sqlite3.Connection:
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL,
             updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS explanation_cache (
+            cache_key TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            language TEXT NOT NULL,
+            explanation TEXT NOT NULL,
+            created_at TEXT NOT NULL
         )
         """
     )
@@ -257,3 +271,82 @@ def get_signature_png() -> bytes | None:
     if not signature_exists():
         return None
     return SIGNATURE_PATH.read_bytes()
+
+
+# --- Explanation Cache ---
+
+
+def _explanation_cache_key(label: str, language: str) -> str:
+    return f"{label.strip().lower()}::{language.strip().lower()}"
+
+
+def get_cached_explanation(label: str, language: str) -> str | None:
+    """Return a cached explanation for `(label, language)` from SQLite, or None."""
+    key = _explanation_cache_key(label, language)
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT explanation FROM explanation_cache WHERE cache_key = ?",
+            (key,),
+        ).fetchone()
+    return str(row["explanation"]) if row else None
+
+
+def save_cached_explanation(label: str, language: str, explanation: str) -> None:
+    """Persist a non-fallback field explanation in SQLite `explanation_cache`."""
+    cleaned = explanation.strip()
+    if not cleaned:
+        return
+    key = _explanation_cache_key(label, language)
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO explanation_cache (cache_key, label, language, explanation, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                explanation = excluded.explanation,
+                created_at = excluded.created_at
+            """,
+            (key, label.strip(), language.strip(), cleaned, now),
+        )
+        conn.commit()
+
+
+# --- TTS Audio Cache ---
+
+
+def _tts_cache_path(text: str, language_code: str) -> Path:
+    digest = hashlib.sha256(
+        f"{language_code.strip().lower()}::{text.strip()}".encode("utf-8")
+    ).hexdigest()
+    return TTS_CACHE_DIR / f"{digest}.wav"
+
+
+def get_cached_tts_audio(text: str, language_code: str) -> bytes | None:
+    """Return cached WAV bytes for `(text, language_code)` if present on disk."""
+    path = _tts_cache_path(text, language_code)
+    if not path.exists() or path.stat().st_size == 0:
+        return None
+    return path.read_bytes()
+
+
+def save_cached_tts_audio(text: str, language_code: str, wav_bytes: bytes) -> Path | None:
+    """Save WAV bytes to `tts_cache/` and prune oldest files beyond `TTS_CACHE_MAX_FILES`."""
+    if not wav_bytes:
+        return None
+    TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    path = _tts_cache_path(text, language_code)
+    path.write_bytes(wav_bytes)
+
+    wav_files = sorted(
+        TTS_CACHE_DIR.glob("*.wav"),
+        key=lambda p: p.stat().st_mtime,
+    )
+    overflow = len(wav_files) - TTS_CACHE_MAX_FILES
+    if overflow > 0:
+        for old_file in wav_files[:overflow]:
+            try:
+                old_file.unlink()
+            except OSError:
+                continue
+    return path
