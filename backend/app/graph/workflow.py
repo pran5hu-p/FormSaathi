@@ -1,6 +1,7 @@
-"""Minimal LangGraph workflow for FormSathi Phase 1.
+"""Persistent LangGraph workflow for FormSathi Phase 1.
 
 Nodes: vault_fill -> voice_extract -> hitl_review (interrupt gate) -> fill_output.
+Supports both `AsyncSqliteSaver` (local dev) and `AsyncPostgresSaver` (Neon/Postgres).
 LangGraph operates strictly on CanonicalFormSchema — never raw PDF/image bytes.
 """
 
@@ -15,8 +16,8 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
+from app.config import CHECKPOINT_DB_URL, is_postgres_url, normalize_psycopg_checkpoint_url
 from app.schemas.form import (
-    BoundingBox,
     CanonicalFormSchema,
     FieldSource,
     FieldType,
@@ -24,9 +25,6 @@ from app.schemas.form import (
 )
 from app.services.sarvam import get_sarvam_service
 from app.services.store import get_signature_png, get_vault_map
-
-BACKEND_ROOT = Path(__file__).resolve().parents[2]
-CHECKPOINT_DB_PATH = BACKEND_ROOT / "data" / "langgraph_checkpoints.sqlite"
 
 ALLOWED_MSGPACK_MODULES = [
     ("app.schemas.form", "BoundingBox"),
@@ -37,10 +35,12 @@ ALLOWED_MSGPACK_MODULES = [
 ]
 
 _saver_cm: Any | None = None
+_pg_pool: Any | None = None
 _compiled_workflow: Any | None = None
 
 
 class FormWorkflowState(TypedDict):
+    user_id: str
     schema: CanonicalFormSchema
     transcript: str
     detected_language: str
@@ -64,48 +64,27 @@ _VAULT_SYNONYMS: dict[str, tuple[str, ...]] = {
 
 def _match_vault_value(field: FormField, vault: dict[str, str]) -> str | None:
     hay = f"{field.target_ref} {field.label}".lower().replace("_", " ")
-    # Exact key match first
     for key, val in vault.items():
         if not val:
             continue
         key_clean = key.lower().replace("_", " ")
         if key_clean == field.target_ref.lower().replace("_", " ") or key_clean == field.label.lower():
             return val
-    # Synonym match
     for key, synonyms in _VAULT_SYNONYMS.items():
         val = vault.get(key)
         if not val:
             continue
         if any(s in hay for s in synonyms):
-            # Avoid filling Emergency Contact with regular phone unless exact match
             if key == "phone" and "emergency" in hay:
                 continue
             return val
     return None
 
 
-def apply_vault_fill(schema: CanonicalFormSchema) -> CanonicalFormSchema:
-    """Populate empty fields from the Profile Vault and attach any saved signature.
-
-    Args:
-        schema: Extracted `CanonicalFormSchema` prior to user review.
-
-    What it does:
-        Loads Profile Vault entries and the saved `signature.png` (if present). For
-        empty fields, attaches the signature data URL to `SIGNATURE` fields and matches
-        exact keys or synonyms (`_VAULT_SYNONYMS`) for `TEXT`/`DATE`/`NUMBER` fields.
-
-    Returns:
-        Updated copy of `CanonicalFormSchema` with matched fields marked `source="vault"`
-        and high confidence (`0.96` / `1.0`).
-
-    Edge cases covered:
-        - Preserves any field that already has a non-empty value.
-        - Avoids filling `Emergency Contact` with regular `phone` unless key matches exactly.
-        - Uses `model_copy` so the input schema is never mutated in place.
-    """
-    vault = get_vault_map()
-    sig_bytes = get_signature_png()
+async def apply_vault_fill(user_id: str, schema: CanonicalFormSchema) -> CanonicalFormSchema:
+    """Populate empty fields from `user_id`'s Profile Vault and saved DB signature."""
+    vault = await get_vault_map(user_id)
+    sig_bytes = await get_signature_png(user_id)
     sig_data_url = (
         f"data:image/png;base64,{base64.b64encode(sig_bytes).decode('ascii')}"
         if sig_bytes
@@ -150,30 +129,11 @@ def apply_vault_fill(schema: CanonicalFormSchema) -> CanonicalFormSchema:
 
 
 async def vault_fill_node(state: FormWorkflowState) -> dict:
-    updated = apply_vault_fill(state["schema"])
+    updated = await apply_vault_fill(state["user_id"], state["schema"])
     return {"schema": updated}
 
 
 async def voice_extract_node(state: FormWorkflowState) -> dict:
-    """LangGraph node that extracts multiple fields from a transcript via Sarvam 105B.
-
-    Args:
-        state: Typed `FormWorkflowState` containing `schema`, `transcript`, and
-            `detected_language`.
-
-    What it does:
-        Skips LLM calls when `transcript` is empty (only computes `needs_followup`
-        for missing or low-confidence `< 0.75` fields). Otherwise invokes
-        `sarvam.extract_fields_from_text()` and applies updates to `CanonicalFormSchema`.
-
-    Returns:
-        Partial state dict with updated `schema`, `agent_reply`, and `needs_followup`.
-
-    Edge cases covered:
-        - Empty/whitespace transcripts do not waste an LLM call.
-        - Preserves `spoken_language` on the schema for regional TTS mirroring.
-        - Marks every extracted field with `source=FieldSource.VOICE` and `source_snippet`.
-    """
     transcript = state.get("transcript", "").strip()
     schema = state["schema"]
     if not transcript:
@@ -183,7 +143,7 @@ async def voice_extract_node(state: FormWorkflowState) -> dict:
         return {"needs_followup": bool(missing)}
 
     sarvam = get_sarvam_service()
-    vault = get_vault_map()
+    vault = await get_vault_map(state["user_id"])
     result = await sarvam.extract_fields_from_text(
         transcript=transcript,
         schema=schema,
@@ -215,31 +175,29 @@ async def voice_extract_node(state: FormWorkflowState) -> dict:
             "spoken_language": state.get("detected_language") or schema.spoken_language,
         }
     )
+    still_missing = [
+        f.label
+        for f in new_fields
+        if f.type != FieldType.SIGNATURE
+        and (f.value is None or str(f.value).strip() == "" or f.confidence < 0.75)
+    ]
+    agent_reply = result.agent_reply
+    if not still_missing:
+        lang = (updated_schema.spoken_language or "").lower()
+        agent_reply = (
+            "All fields are filled! Please review and click Approve & Download."
+            if lang == "en-in"
+            else "Saare fields bhar gaye hain! Kripya review karke Approve & Download par click karein."
+        )
     return {
         "schema": updated_schema,
-        "agent_reply": result.agent_reply,
-        "needs_followup": result.needs_followup,
+        "agent_reply": agent_reply,
+        "needs_followup": bool(still_missing),
     }
 
 
 async def hitl_review_node(state: FormWorkflowState) -> dict:
-    """Mandatory HITL interrupt gate before generating any downloadable file.
-
-    Args:
-        state: Typed `FormWorkflowState` holding the current `CanonicalFormSchema`.
-
-    What it does:
-        Calls LangGraph `interrupt(...)` to pause execution until the user explicitly
-        reviews and approves the form in the UI. When resumed via
-        `Command(resume=approved_schema)`, stores the approved schema into state.
-
-    Returns:
-        Partial state dict with `approved` and (when provided) the approved `schema`.
-
-    Edge cases covered:
-        - Accepts `CanonicalFormSchema`, a schema dict, or a boolean resume payload.
-        - Guarantees no file is ever auto-exported without explicit approval.
-    """
+    """Mandatory HITL interrupt gate before generating any downloadable file."""
     resumed = interrupt(
         {
             "form_id": state["schema"].form_id,
@@ -275,28 +233,57 @@ def build_form_workflow(checkpointer: Any):
 
 
 async def init_form_workflow() -> Any:
-    """Open AsyncSqliteSaver checkpoint DB and compile the workflow (FastAPI startup)."""
-    global _saver_cm, _compiled_workflow
+    """Open `AsyncPostgresSaver` (Neon/Postgres) or `AsyncSqliteSaver` (local dev)."""
+    global _saver_cm, _pg_pool, _compiled_workflow
     if _compiled_workflow is not None:
         return _compiled_workflow
 
-    CHECKPOINT_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    _saver_cm = AsyncSqliteSaver.from_conn_string(str(CHECKPOINT_DB_PATH))
+    serde = JsonPlusSerializer(allowed_msgpack_modules=ALLOWED_MSGPACK_MODULES)
+
+    if is_postgres_url(CHECKPOINT_DB_URL):
+        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+        from psycopg.rows import dict_row
+        from psycopg_pool import AsyncConnectionPool
+
+        conninfo = normalize_psycopg_checkpoint_url(CHECKPOINT_DB_URL)
+        _pg_pool = AsyncConnectionPool(
+            conninfo=conninfo,
+            max_size=10,
+            open=False,
+            kwargs={
+                "autocommit": True,
+                "prepare_threshold": 0,  # Neon connection pooler compatibility
+                "row_factory": dict_row,
+            },
+        )
+        await _pg_pool.open()
+        saver = AsyncPostgresSaver(_pg_pool, serde=serde)
+        await saver.setup()
+        _compiled_workflow = build_form_workflow(saver)
+        return _compiled_workflow
+
+    sqlite_path = Path(CHECKPOINT_DB_URL)
+    sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+    _saver_cm = AsyncSqliteSaver.from_conn_string(str(sqlite_path))
     saver = await _saver_cm.__aenter__()
-    saver.serde = JsonPlusSerializer(allowed_msgpack_modules=ALLOWED_MSGPACK_MODULES)
+    saver.serde = serde
     await saver.setup()
     _compiled_workflow = build_form_workflow(saver)
     return _compiled_workflow
 
 
 async def close_form_workflow() -> None:
-    """Close AsyncSqliteSaver connection cleanly (FastAPI shutdown)."""
-    global _saver_cm, _compiled_workflow
+    """Close active LangGraph checkpointer connection/pool cleanly on shutdown."""
+    global _saver_cm, _pg_pool, _compiled_workflow
     cm = _saver_cm
+    pool = _pg_pool
     _saver_cm = None
+    _pg_pool = None
     _compiled_workflow = None
     if cm is not None:
         await cm.__aexit__(None, None, None)
+    if pool is not None:
+        await pool.close()
 
 
 def get_form_workflow() -> Any:

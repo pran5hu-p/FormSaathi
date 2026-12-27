@@ -16,8 +16,8 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import { apiFetch } from "@/lib/api";
 import {
-  API_BASE_URL,
   ExplainFieldResponseSchema,
   VoiceFillResponseSchema,
   type CanonicalForm,
@@ -89,6 +89,30 @@ export function ReviewPanel({
   const [agentReply, setAgentReply] = useState<string | null>(null);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [isMuted, setIsMuted] = useState(false);
+  const [sigPreviewUrl, setSigPreviewUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!hasSignature) {
+      setSigPreviewUrl(null);
+      return;
+    }
+    let revoked = false;
+    let objectUrl: string | null = null;
+    void apiFetch("/api/vault/signature", { cache: "no-store" })
+      .then((res) => (res.ok ? res.blob() : null))
+      .then((blob) => {
+        if (revoked || !blob) return;
+        objectUrl = URL.createObjectURL(blob);
+        setSigPreviewUrl(objectUrl);
+      })
+      .catch(() => {
+        if (!revoked) setSigPreviewUrl(null);
+      });
+    return () => {
+      revoked = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [hasSignature]);
 
   useEffect(() => {
     if (!focusedFieldId) return;
@@ -104,7 +128,7 @@ export function ReviewPanel({
     setVoiceError(null);
     setIsProcessingVoice(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/forms/${form.form_id}/voice`, {
+      const res = await apiFetch(`/api/forms/${form.form_id}/voice`, {
         method: "POST",
         body,
       });
@@ -181,7 +205,7 @@ export function ReviewPanel({
 
     setExplainingId(fieldId);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/forms/${form.form_id}/explain-field`, {
+      const res = await apiFetch(`/api/forms/${form.form_id}/explain-field`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ field_id: fieldId }),
@@ -224,7 +248,7 @@ export function ReviewPanel({
 
     setLoadingAudioId(fieldId);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/forms/${form.form_id}/explain-field`, {
+      const res = await apiFetch(`/api/forms/${form.form_id}/explain-field`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ field_id: fieldId, with_audio: true }),
@@ -257,7 +281,7 @@ export function ReviewPanel({
     setSavingVaultId(field.id);
     try {
       if (nextSaved) {
-        const res = await fetch(`${API_BASE_URL}/api/vault`, {
+        const res = await apiFetch("/api/vault", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -268,7 +292,7 @@ export function ReviewPanel({
           setSaveToVaultMap((prev) => ({ ...prev, [field.id]: true }));
         }
       } else {
-        const res = await fetch(`${API_BASE_URL}/api/vault/${encodeURIComponent(key)}`, {
+        const res = await apiFetch(`/api/vault/${encodeURIComponent(key)}`, {
           method: "DELETE",
         });
         if (res.ok || res.status === 404) {
@@ -434,11 +458,16 @@ export function ReviewPanel({
                     (typeof field.value === "string" && field.value.startsWith("data:image/")) ? (
                       <div className="flex items-center gap-2.5">
                         {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img
-                          src={`${API_BASE_URL}/api/vault/signature`}
-                          alt="Saved signature"
-                          className="h-6 rounded bg-white/95 px-2 py-0.5 object-contain"
-                        />
+                        {(sigPreviewUrl || (typeof field.value === "string" && field.value.startsWith("data:image/"))) && (
+                          <img
+                            src={
+                              sigPreviewUrl ??
+                              (typeof field.value === "string" ? field.value : "")
+                            }
+                            alt="Saved signature"
+                            className="h-6 rounded bg-white/95 px-2 py-0.5 object-contain"
+                          />
+                        )}
                         <span className="text-[11px] text-[#5E626A]">Ready to stamp</span>
                       </div>
                     ) : (

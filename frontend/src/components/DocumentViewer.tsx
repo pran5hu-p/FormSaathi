@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { ChevronLeft, ChevronRight, FileText, Loader2, Upload } from "lucide-react";
-import { API_BASE_URL, type CanonicalForm, type FieldSource } from "@/lib/schemas";
+import { apiFetch } from "@/lib/api";
+import { type CanonicalForm, type FieldSource } from "@/lib/schemas";
 
 interface DocumentViewerProps {
   form: CanonicalForm | null;
@@ -75,6 +76,32 @@ export function DocumentViewer({
   onOpenPicker,
 }: DocumentViewerProps) {
   const boxRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!form) {
+      setPreviewUrl(null);
+      return;
+    }
+    let revoked = false;
+    let objectUrl: string | null = null;
+    void apiFetch(`/api/forms/${form.form_id}/preview?page=${activePage}`, {
+      cache: "no-store",
+    })
+      .then((res) => (res.ok ? res.blob() : null))
+      .then((blob) => {
+        if (revoked || !blob) return;
+        objectUrl = URL.createObjectURL(blob);
+        setPreviewUrl(objectUrl);
+      })
+      .catch(() => {
+        if (!revoked) setPreviewUrl(null);
+      });
+    return () => {
+      revoked = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [form?.form_id, activePage]);
 
   useEffect(() => {
     const targetId = hoveredFieldId ?? focusedFieldId;
@@ -191,12 +218,14 @@ export function DocumentViewer({
           <div className="flex-1 overflow-auto px-7 pt-3 pb-8">
             <div className="relative mx-auto w-full max-w-[760px] overflow-hidden rounded-xl bg-[#FAFAFA] shadow-[0_28px_80px_rgba(0,0,0,0.6),0_0_0_1px_rgba(255,255,255,0.06)]">
               {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={`${API_BASE_URL}/api/forms/${form.form_id}/preview?page=${activePage}`}
-                alt={`${form.title} page ${activePage}`}
-                className="block h-auto w-full select-none"
-                draggable={false}
-              />
+              {previewUrl && (
+                <img
+                  src={previewUrl}
+                  alt={`${form.title} page ${activePage}`}
+                  className="block h-auto w-full select-none"
+                  draggable={false}
+                />
+              )}
 
               {/* Normalized Bounding Box Overlays */}
               {pageFields.map((field) => {

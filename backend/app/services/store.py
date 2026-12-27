@@ -1,26 +1,34 @@
+"""Async SQLAlchemy 2.0 data-access layer + disk TTS cache helpers.
+
+All user-owned data (`forms`, `vault_entries`, `users.signature_png`,
+`users.preferred_language`) is strictly scoped by `user_id`.
+Only `explanation_cache` (DB) and `tts_cache/` (disk, 50-file cap) are shared
+globally because they contain zero personal data.
+"""
+
+from __future__ import annotations
+
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
-import sqlite3
 from typing import Any
 
+from sqlalchemy import delete, select
+
+from app.config import (
+    DATA_DIR,
+    TTS_CACHE_DIR,
+    TTS_CACHE_MAX_FILES,
+    UPLOADS_DIR,
+)
 from app.schemas.form import CanonicalFormSchema
-
-BACKEND_ROOT = Path(__file__).resolve().parents[2]
-DATA_DIR = BACKEND_ROOT / "data"
-UPLOADS_DIR = BACKEND_ROOT / "tmp" / "uploads"
-DB_PATH = DATA_DIR / "formsathi.db"
-SIGNATURE_PATH = DATA_DIR / "signature.png"
-TTS_CACHE_DIR = DATA_DIR / "tts_cache"
-TTS_CACHE_MAX_FILES = 50
-
-_STARTER_VAULT: list[tuple[str, str, str]] = [
-    ("full_name", "Full Name", "Aarav Sharma"),
-    ("roll_number", "Roll Number", "22CS104"),
-    ("email", "Email Address", "aarav.sharma@college.edu"),
-    ("phone", "Mobile Number", "9876543210"),
-    ("blood_group", "Blood Group", "O+"),
-]
+from app.services.db import (
+    ExplanationCache,
+    FormRecord,
+    User,
+    VaultEntry,
+    async_session_factory,
+)
 
 
 def _ensure_dirs() -> None:
@@ -28,291 +36,292 @@ def _ensure_dirs() -> None:
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def _connect() -> sqlite3.Connection:
-    _ensure_dirs()
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS forms (
-            form_id TEXT PRIMARY KEY,
-            filename TEXT NOT NULL,
-            content_type TEXT NOT NULL,
-            source_type TEXT NOT NULL,
-            file_path TEXT NOT NULL,
-            schema_json TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS vault_entries (
-            key TEXT PRIMARY KEY,
-            label TEXT NOT NULL,
-            value TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS user_settings (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS explanation_cache (
-            cache_key TEXT PRIMARY KEY,
-            label TEXT NOT NULL,
-            language TEXT NOT NULL,
-            explanation TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )
-        """
-    )
-    count = conn.execute("SELECT COUNT(*) FROM vault_entries").fetchone()[0]
-    if count == 0:
-        now = datetime.now(timezone.utc).isoformat()
-        conn.executemany(
-            "INSERT OR IGNORE INTO vault_entries (key, label, value, updated_at) VALUES (?, ?, ?, ?)",
-            [(k, label, val, now) for k, label, val in _STARTER_VAULT],
-        )
-    conn.commit()
-    return conn
+# --- Forms (scoped by user_id) ---
 
 
-def save_form_record(
+async def save_form_record(
     *,
+    user_id: str,
     form_id: str,
     filename: str,
     content_type: str,
     file_bytes: bytes,
     schema: CanonicalFormSchema,
+    status: str = "in_review",
 ) -> Path:
-    """Persist an uploaded form file on disk and store its schema metadata in SQLite.
-
-    Args:
-        form_id: Unique UUID identifying the form session.
-        filename: Original uploaded filename.
-        content_type: MIME type (`application/pdf`, `image/png`, `image/jpeg`).
-        file_bytes: Raw bytes of the uploaded document.
-        schema: Initial normalized `CanonicalFormSchema`.
-
-    What it does:
-        Ensures storage directories exist, writes raw bytes to `backend/tmp/uploads/`,
-        and upserts the form record with serialized `schema_json` into `formsathi.db`.
-
-    Returns:
-        `Path` to the saved original file on disk.
-
-    Edge cases covered:
-        - Automatically creates missing `data/` and `tmp/uploads/` directories.
-        - Uses `.bin` extension fallback if filename has no suffix.
-    """
+    """Persist an uploaded form file on disk and store its user-scoped DB record."""
     _ensure_dirs()
     safe_ext = Path(filename).suffix.lower() or ".bin"
-    stored_path = UPLOADS_DIR / f"{form_id}{safe_ext}"
+    stored_path = UPLOADS_DIR / f"{user_id}_{form_id}{safe_ext}"
     stored_path.write_bytes(file_bytes)
 
-    now = datetime.now(timezone.utc).isoformat()
-    with _connect() as conn:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO forms
-                (form_id, filename, content_type, source_type, file_path, schema_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                form_id,
-                filename,
-                content_type,
-                schema.source_type,
-                str(stored_path),
-                schema.model_dump_json(),
-                now,
-            ),
-        )
-        conn.commit()
+    async with async_session_factory() as session:
+        existing = (
+            await session.execute(select(FormRecord).where(FormRecord.id == form_id))
+        ).scalar_one_or_none()
+        if existing is None:
+            session.add(
+                FormRecord(
+                    id=form_id,
+                    user_id=user_id,
+                    original_filename=filename,
+                    content_type=content_type,
+                    source_type=schema.source_type,
+                    file_path=str(stored_path),
+                    schema_json=schema.model_dump_json(),
+                    status=status,
+                )
+            )
+        else:
+            existing.original_filename = filename
+            existing.content_type = content_type
+            existing.source_type = schema.source_type
+            existing.file_path = str(stored_path)
+            existing.schema_json = schema.model_dump_json()
+            existing.status = status
+        await session.commit()
     return stored_path
 
 
-def get_form_record(form_id: str) -> dict[str, Any] | None:
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT * FROM forms WHERE form_id = ?",
-            (form_id,),
-        ).fetchone()
+async def get_form_record(form_id: str) -> dict[str, Any] | None:
+    """Return a form record dict by ID (caller must verify `record['user_id']`)."""
+    async with async_session_factory() as session:
+        row = (
+            await session.execute(select(FormRecord).where(FormRecord.id == form_id))
+        ).scalar_one_or_none()
     if row is None:
         return None
-    return dict(row)
+    return {
+        "form_id": row.id,
+        "user_id": row.user_id,
+        "filename": row.original_filename,
+        "content_type": row.content_type,
+        "source_type": row.source_type,
+        "file_path": row.file_path,
+        "schema_json": row.schema_json,
+        "status": row.status,
+        "created_at": row.created_at.isoformat(),
+    }
 
 
-def update_form_schema(form_id: str, schema: CanonicalFormSchema) -> None:
-    with _connect() as conn:
-        conn.execute(
-            "UPDATE forms SET schema_json = ? WHERE form_id = ?",
-            (schema.model_dump_json(), form_id),
-        )
-        conn.commit()
+async def update_form_schema(
+    user_id: str,
+    form_id: str,
+    schema: CanonicalFormSchema,
+    status: str | None = None,
+) -> None:
+    """Update serialized `CanonicalFormSchema` for a form owned by `user_id`."""
+    async with async_session_factory() as session:
+        row = (
+            await session.execute(
+                select(FormRecord).where(
+                    FormRecord.id == form_id,
+                    FormRecord.user_id == user_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return
+        row.schema_json = schema.model_dump_json()
+        if status is not None:
+            row.status = status
+        await session.commit()
 
 
-# --- Profile Vault ---
+# --- Profile Vault (scoped by user_id) ---
 
 
-def list_vault_entries() -> list[dict[str, str]]:
-    with _connect() as conn:
-        rows = conn.execute(
-            "SELECT key, label, value, updated_at FROM vault_entries ORDER BY label ASC"
-        ).fetchall()
-    return [dict(row) for row in rows]
+async def list_vault_entries(user_id: str) -> list[dict[str, str]]:
+    """Return all Vault entries owned by `user_id`, sorted by label."""
+    async with async_session_factory() as session:
+        rows = (
+            await session.execute(
+                select(VaultEntry)
+                .where(VaultEntry.user_id == user_id)
+                .order_by(VaultEntry.label.asc())
+            )
+        ).scalars().all()
+    return [
+        {
+            "key": r.key,
+            "label": r.label,
+            "value": r.value,
+            "updated_at": r.updated_at.isoformat(),
+        }
+        for r in rows
+    ]
 
 
-def get_vault_map() -> dict[str, str]:
-    return {entry["key"]: entry["value"] for entry in list_vault_entries()}
+async def get_vault_map(user_id: str) -> dict[str, str]:
+    return {entry["key"]: entry["value"] for entry in await list_vault_entries(user_id)}
 
 
-def upsert_vault_entries(entries: list[dict[str, str]]) -> list[dict[str, str]]:
-    """Insert or update reusable Profile Vault entries in SQLite.
-
-    Args:
-        entries: List of dicts containing `key`, optional `label`, and `value`.
-
-    What it does:
-        Normalizes keys (lowercase, underscores), derives a title-case label if missing,
-        and performs `ON CONFLICT(key) DO UPDATE` with a UTC timestamp.
-
-    Returns:
-        Full updated list of Vault entries sorted alphabetically by `label`.
-
-    Edge cases covered:
-        - Skips entries whose normalized `key` is empty.
-        - Trims leading/trailing whitespace from `key`, `label`, and `value`.
-    """
-    now = datetime.now(timezone.utc).isoformat()
-    with _connect() as conn:
+async def upsert_vault_entries(
+    user_id: str,
+    entries: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    """Insert or update reusable Profile Vault entries scoped to `user_id`."""
+    now = datetime.now(timezone.utc)
+    async with async_session_factory() as session:
         for entry in entries:
             key = entry["key"].strip().lower().replace(" ", "_")
             if not key:
                 continue
             label = entry.get("label", "").strip() or key.replace("_", " ").title()
             value = entry.get("value", "").strip()
-            conn.execute(
-                """
-                INSERT INTO vault_entries (key, label, value, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET
-                    label = excluded.label,
-                    value = excluded.value,
-                    updated_at = excluded.updated_at
-                """,
-                (key, label, value, now),
+
+            existing = (
+                await session.execute(
+                    select(VaultEntry).where(
+                        VaultEntry.user_id == user_id,
+                        VaultEntry.key == key,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                session.add(
+                    VaultEntry(
+                        user_id=user_id,
+                        key=key,
+                        label=label,
+                        value=value,
+                        updated_at=now,
+                    )
+                )
+            else:
+                existing.label = label
+                existing.value = value
+                existing.updated_at = now
+        await session.commit()
+    return await list_vault_entries(user_id)
+
+
+async def delete_vault_entry(user_id: str, key: str) -> bool:
+    """Delete a Vault entry scoped to `user_id`."""
+    async with async_session_factory() as session:
+        result = await session.execute(
+            delete(VaultEntry).where(
+                VaultEntry.user_id == user_id,
+                VaultEntry.key == key,
             )
-        conn.commit()
-    return list_vault_entries()
-
-
-def delete_vault_entry(key: str) -> bool:
-    with _connect() as conn:
-        cur = conn.execute("DELETE FROM vault_entries WHERE key = ?", (key,))
-        conn.commit()
-    return cur.rowcount > 0
-
-
-# --- User Settings ---
-
-
-def get_preferred_language() -> str:
-    """Return the user's saved preferred language code (defaults to 'hinglish')."""
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT value FROM user_settings WHERE key = 'preferred_language'"
-        ).fetchone()
-    return str(row["value"]) if row else "hinglish"
-
-
-def set_preferred_language(language_code: str) -> str:
-    """Persist the user's preferred explanation/reply language in SQLite."""
-    cleaned = language_code.strip() or "hinglish"
-    now = datetime.now(timezone.utc).isoformat()
-    with _connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO user_settings (key, value, updated_at)
-            VALUES ('preferred_language', ?, ?)
-            ON CONFLICT(key) DO UPDATE SET
-                value = excluded.value,
-                updated_at = excluded.updated_at
-            """,
-            (cleaned, now),
         )
-        conn.commit()
+        await session.commit()
+    return (result.rowcount or 0) > 0
+
+
+# --- User Settings (scoped by user_id) ---
+
+
+async def get_preferred_language(user_id: str) -> str:
+    """Return the user's saved preferred language code (defaults to 'hinglish')."""
+    async with async_session_factory() as session:
+        user = (
+            await session.execute(select(User).where(User.id == user_id))
+        ).scalar_one_or_none()
+    return user.preferred_language if user and user.preferred_language else "hinglish"
+
+
+async def set_preferred_language(user_id: str, language_code: str) -> str:
+    """Persist the user's preferred explanation/reply language on `users`."""
+    cleaned = language_code.strip() or "hinglish"
+    async with async_session_factory() as session:
+        user = (
+            await session.execute(select(User).where(User.id == user_id))
+        ).scalar_one_or_none()
+        if user is not None:
+            user.preferred_language = cleaned
+            await session.commit()
     return cleaned
 
 
-# --- Signature ---
+# --- Signature (stored in users.signature_png BLOB/BYTEA) ---
 
 
-def signature_exists() -> bool:
-    return SIGNATURE_PATH.exists() and SIGNATURE_PATH.stat().st_size > 0
+async def signature_exists(user_id: str) -> bool:
+    return (await get_signature_png(user_id)) is not None
 
 
-def save_signature_png(png_bytes: bytes) -> Path:
-    _ensure_dirs()
-    SIGNATURE_PATH.write_bytes(png_bytes)
-    return SIGNATURE_PATH
+async def save_signature_png(user_id: str, png_bytes: bytes) -> None:
+    async with async_session_factory() as session:
+        user = (
+            await session.execute(select(User).where(User.id == user_id))
+        ).scalar_one_or_none()
+        if user is not None:
+            user.signature_png = png_bytes
+            await session.commit()
 
 
-def get_signature_png() -> bytes | None:
-    if not signature_exists():
+async def get_signature_png(user_id: str) -> bytes | None:
+    async with async_session_factory() as session:
+        user = (
+            await session.execute(select(User).where(User.id == user_id))
+        ).scalar_one_or_none()
+    if user is None or not user.signature_png:
         return None
-    return SIGNATURE_PATH.read_bytes()
+    return bytes(user.signature_png)
 
 
-# --- Explanation Cache ---
+async def delete_signature_png(user_id: str) -> bool:
+    async with async_session_factory() as session:
+        user = (
+            await session.execute(select(User).where(User.id == user_id))
+        ).scalar_one_or_none()
+        if user is None or not user.signature_png:
+            return False
+        user.signature_png = None
+        await session.commit()
+    return True
+
+
+# --- Explanation Cache (globally shared, zero personal data) ---
 
 
 def _explanation_cache_key(label: str, language: str) -> str:
     return f"{label.strip().lower()}::{language.strip().lower()}"
 
 
-def get_cached_explanation(label: str, language: str) -> str | None:
-    """Return a cached explanation for `(label, language)` from SQLite, or None."""
+async def get_cached_explanation(label: str, language: str) -> str | None:
+    """Return a cached explanation for `(label, language)`, or None."""
     key = _explanation_cache_key(label, language)
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT explanation FROM explanation_cache WHERE cache_key = ?",
-            (key,),
-        ).fetchone()
-    return str(row["explanation"]) if row else None
+    async with async_session_factory() as session:
+        row = (
+            await session.execute(
+                select(ExplanationCache).where(ExplanationCache.cache_key == key)
+            )
+        ).scalar_one_or_none()
+    return row.explanation if row else None
 
 
-def save_cached_explanation(label: str, language: str, explanation: str) -> None:
-    """Persist a non-fallback field explanation in SQLite `explanation_cache`."""
+async def save_cached_explanation(label: str, language: str, explanation: str) -> None:
+    """Persist a non-fallback field explanation in the global `explanation_cache`."""
     cleaned = explanation.strip()
     if not cleaned:
         return
     key = _explanation_cache_key(label, language)
-    now = datetime.now(timezone.utc).isoformat()
-    with _connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO explanation_cache (cache_key, label, language, explanation, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(cache_key) DO UPDATE SET
-                explanation = excluded.explanation,
-                created_at = excluded.created_at
-            """,
-            (key, label.strip(), language.strip(), cleaned, now),
-        )
-        conn.commit()
+    now = datetime.now(timezone.utc)
+    async with async_session_factory() as session:
+        existing = (
+            await session.execute(
+                select(ExplanationCache).where(ExplanationCache.cache_key == key)
+            )
+        ).scalar_one_or_none()
+        if existing is None:
+            session.add(
+                ExplanationCache(
+                    cache_key=key,
+                    label=label.strip(),
+                    language=language.strip(),
+                    explanation=cleaned,
+                    created_at=now,
+                )
+            )
+        else:
+            existing.explanation = cleaned
+            existing.created_at = now
+        await session.commit()
 
 
-# --- TTS Audio Cache ---
+# --- TTS Audio Cache (globally shared on disk, 50-file cap) ---
 
 
 def _tts_cache_path(text: str, language_code: str) -> Path:

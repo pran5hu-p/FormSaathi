@@ -3,8 +3,8 @@
 import { useEffect, useState } from "react";
 import { motion } from "framer-motion";
 import { Loader2, Plus, Trash2 } from "lucide-react";
+import { apiFetch } from "@/lib/api";
 import {
-  API_BASE_URL,
   PREFERRED_LANGUAGE_OPTIONS,
   VaultListResponseSchema,
   type VaultEntry,
@@ -23,7 +23,7 @@ export function VaultView() {
   async function loadVault() {
     setLoading(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/vault`, { cache: "no-store" });
+      const res = await apiFetch("/api/vault", { cache: "no-store" });
       if (!res.ok) return;
       const parsed = VaultListResponseSchema.safeParse(await res.json());
       if (parsed.success) {
@@ -31,6 +31,8 @@ export function VaultView() {
         setHasSignature(parsed.data.has_signature);
         setPreferredLanguage(parsed.data.preferred_language);
       }
+    } catch {
+      setStatusMsg("Could not reach backend API.");
     } finally {
       setLoading(false);
     }
@@ -47,7 +49,7 @@ export function VaultView() {
     setSaving(true);
     setStatusMsg(null);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/vault`, {
+      const res = await apiFetch("/api/vault", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -74,7 +76,7 @@ export function VaultView() {
     setPreferredLanguage(nextLang);
     setStatusMsg(null);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/vault`, {
+      const res = await apiFetch("/api/vault", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ entries: [], preferred_language: nextLang }),
@@ -108,7 +110,7 @@ export function VaultView() {
 
   async function handleDelete(key: string) {
     try {
-      const res = await fetch(`${API_BASE_URL}/api/vault/${encodeURIComponent(key)}`, {
+      const res = await apiFetch(`/api/vault/${encodeURIComponent(key)}`, {
         method: "DELETE",
       });
       if (!res.ok) return;

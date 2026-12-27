@@ -36,8 +36,46 @@ logger = logging.getLogger(__name__)
 
 SARVAM_BASE_URL = "https://api.sarvam.ai"
 DEFAULT_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
-MAX_TOKEN_CAP = 16000
-MAX_LLM_ATTEMPTS = 2  # initial + 1 smart retry
+DEFAULT_LIMITS = httpx.Limits(
+    max_keepalive_connections=10,
+    max_connections=20,
+    keepalive_expiry=60.0,
+)
+MAX_TOKEN_CAP = 24000
+MAX_LLM_ATTEMPTS = 4  # initial + up to 3 smart retries
+
+_shared_http_client: httpx.AsyncClient | None = None
+
+
+async def init_sarvam_client() -> httpx.AsyncClient:
+    """Create the shared keep-alive httpx.AsyncClient (called in FastAPI lifespan)."""
+    global _shared_http_client
+    if _shared_http_client is None or _shared_http_client.is_closed:
+        _shared_http_client = httpx.AsyncClient(
+            timeout=DEFAULT_TIMEOUT,
+            limits=DEFAULT_LIMITS,
+        )
+    return _shared_http_client
+
+
+async def close_sarvam_client() -> None:
+    """Close the shared httpx.AsyncClient cleanly (called in FastAPI shutdown)."""
+    global _shared_http_client
+    client = _shared_http_client
+    _shared_http_client = None
+    if client is not None and not client.is_closed:
+        await client.aclose()
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    """Return the shared keep-alive client (lazily initializes for standalone scripts/tests)."""
+    global _shared_http_client
+    if _shared_http_client is None or _shared_http_client.is_closed:
+        _shared_http_client = httpx.AsyncClient(
+            timeout=DEFAULT_TIMEOUT,
+            limits=DEFAULT_LIMITS,
+        )
+    return _shared_http_client
 
 
 class TruncatedLLMResponseError(RuntimeError):
@@ -407,17 +445,17 @@ class SarvamService:
             return []
 
         try:
-            async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-                files = {"file": (f"page_{page}.png", image_bytes, "image/png")}
-                resp = await client.post(
-                    f"{SARVAM_BASE_URL}/doc-ai/v1/job/parse",
-                    headers=self._headers(json_content=False),
-                    files=files,
-                    data={"model": "sarvam-vision"},
-                )
-                if resp.status_code >= 400:
-                    return []
-                payload: dict[str, Any] = resp.json()
+            client = _get_http_client()
+            files = {"file": (f"page_{page}.png", image_bytes, "image/png")}
+            resp = await client.post(
+                f"{SARVAM_BASE_URL}/doc-ai/v1/job/parse",
+                headers=self._headers(json_content=False),
+                files=files,
+                data={"model": "sarvam-vision"},
+            )
+            if resp.status_code >= 400:
+                return []
+            payload: dict[str, Any] = resp.json()
         except Exception:
             return []
 
@@ -493,6 +531,9 @@ class SarvamService:
                 "hi-IN",
             )
 
+        if len(audio_bytes) < 500:
+            raise ValueError("Recording was too short or empty. Please speak for at least 1 second.")
+
         content_type = "audio/webm"
         lower = filename.lower()
         if lower.endswith(".wav"):
@@ -501,19 +542,36 @@ class SarvamService:
             content_type = "audio/mpeg"
         elif lower.endswith(".m4a"):
             content_type = "audio/mp4"
+        elif lower.endswith(".ogg") or lower.endswith(".opus"):
+            content_type = "audio/ogg"
+        elif lower.endswith(".flac"):
+            content_type = "audio/flac"
 
-        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-            resp = await client.post(
-                f"{SARVAM_BASE_URL}/speech-to-text",
-                headers=self._headers(json_content=False),
-                files={"file": (filename, audio_bytes, content_type)},
-                data={"model": "saaras:v4"},
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            transcript = str(data.get("transcript") or "").strip()
-            lang_code = str(data.get("language_code") or "en-IN")
-            return transcript, lang_code
+        client = _get_http_client()
+        resp = await client.post(
+            f"{SARVAM_BASE_URL}/speech-to-text",
+            headers=self._headers(json_content=False),
+            files={"file": (filename, audio_bytes, content_type)},
+            data={"model": "saaras:v4"},
+        )
+        if resp.status_code >= 400:
+            detail = resp.text[:300]
+            try:
+                err_json = resp.json()
+                err_obj = err_json.get("error")
+                if isinstance(err_obj, dict) and err_obj.get("message"):
+                    detail = str(err_obj["message"])
+                elif err_json.get("detail"):
+                    detail = str(err_json["detail"])
+            except Exception:
+                pass
+            logger.warning("Sarvam STT error %d for %s (%d bytes): %s", resp.status_code, filename, len(audio_bytes), detail)
+            raise ValueError(f"Speech recognition failed ({resp.status_code}): {detail}")
+
+        data = resp.json()
+        transcript = str(data.get("transcript") or "").strip()
+        lang_code = str(data.get("language_code") or "en-IN")
+        return transcript, lang_code
 
     async def _chat_json(
         self,
@@ -545,35 +603,35 @@ class SarvamService:
             - Raises `TruncatedLLMResponseError` when `sarvam-105b` exhausts tokens on
               `reasoning_content` and leaves `content` empty/`None`.
         """
-        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-            resp = await client.post(
-                f"{SARVAM_BASE_URL}/v2/chat/completions",
-                headers=self._headers(json_content=True),
-                json={
-                    "model": "sarvam-105b",
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "temperature": temperature,
-                    "max_tokens": max_tokens,
-                    "reasoning_effort": reasoning_effort,
-                },
+        client = _get_http_client()
+        resp = await client.post(
+            f"{SARVAM_BASE_URL}/v2/chat/completions",
+            headers=self._headers(json_content=True),
+            json={
+                "model": "sarvam-105b",
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "reasoning_effort": reasoning_effort,
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        choice = data["choices"][0]
+        finish_reason = choice.get("finish_reason")
+        content = choice.get("message", {}).get("content")
+        if finish_reason == "length":
+            raise TruncatedLLMResponseError(
+                f"LLM response truncated at max_tokens={max_tokens} (finish_reason='length')."
             )
-            resp.raise_for_status()
-            data = resp.json()
-            choice = data["choices"][0]
-            finish_reason = choice.get("finish_reason")
-            content = choice.get("message", {}).get("content")
-            if finish_reason == "length":
-                raise TruncatedLLMResponseError(
-                    f"LLM response truncated at max_tokens={max_tokens} (finish_reason='length')."
-                )
-            if not content or not str(content).strip():
-                raise TruncatedLLMResponseError(
-                    f"LLM returned empty content at max_tokens={max_tokens}."
-                )
-            return str(content)
+        if not content or not str(content).strip():
+            raise TruncatedLLMResponseError(
+                f"LLM returned empty content at max_tokens={max_tokens}."
+            )
+        return str(content)
 
     async def extract_fields_from_text(
         self,
@@ -660,6 +718,16 @@ class SarvamService:
             for f in non_sig_fields
             if f.value is not None and str(f.value).strip() != ""
         }
+        already_filled_labels = [
+            f.label
+            for f in non_sig_fields
+            if f.value is not None and str(f.value).strip() != "" and f.confidence >= 0.75
+        ]
+        still_missing_labels = [
+            f.label
+            for f in non_sig_fields
+            if f.value is None or str(f.value).strip() == "" or f.confidence < 0.75
+        ]
         slim_vault = {k: v for k, v in vault_data.items() if k.lower() not in already_filled_keys}
         today = date.today()
         system_prompt = (
@@ -668,10 +736,16 @@ class SarvamService:
             "If the user's message is off-topic or unrelated to filling the form (e.g., food/lunch, "
             "jokes, weather, coding, trivia, casual chat), DO NOT answer the off-topic question — "
             "return updates: [], needs_followup: true, and politely redirect in reply_language back "
-            "to filling the missing form fields.\n"
+            "to filling the remaining_missing_fields.\n"
             "Given a messy voice transcript in English, Hinglish, or any Indian language, "
             "extract ONLY the fields explicitly mentioned in the transcript (sparse updates — "
             "do NOT echo unmentioned fields). "
+            "FILLED-STATE TRACKING (MANDATORY): Fields in already_filled_fields are ALREADY filled — "
+            "NEVER ask the user for them again. After applying your current updates, check which "
+            "items in remaining_missing_fields are still unfilled. "
+            "Only ask for those still-unfilled items. If ALL fields are now filled after your "
+            "updates, set needs_followup: false and reply briefly in reply_language that all "
+            "fields are filled and ready to review & approve.\n"
             "FORM VALUE LANGUAGE: By default, normalize all extracted form values into crisp, "
             "formal English suitable for official paperwork (dates as DD/MM/YYYY, resolving "
             "relative dates using today_date). HOWEVER, if the user explicitly says to fill the "
@@ -692,6 +766,8 @@ class SarvamService:
                 "today_weekday": today.strftime("%A"),
                 "reply_language": reply_label,
                 "transcript": transcript,
+                "already_filled_fields": already_filled_labels,
+                "remaining_missing_fields": still_missing_labels,
                 "vault_hints": slim_vault,
                 "form_fields": fields_desc,
             },
@@ -852,26 +928,26 @@ class SarvamService:
             return cached_wav
 
         try:
-            async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-                resp = await client.post(
-                    f"{SARVAM_BASE_URL}/text-to-speech",
-                    headers=self._headers(json_content=True),
-                    json={
-                        "text": text_slice,
-                        "target_language_code": tts_lang,
-                        "model": "bulbul:v4-flash",
-                        "speaker": "ishita_enhi_companion",
-                        "pace": 1.0,
-                        "speech_sample_rate": 22050,
-                    },
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                audios = data.get("audios") or []
-                if audios:
-                    wav_bytes = base64.b64decode(audios[0])
-                    save_cached_tts_audio(text_slice, tts_lang, wav_bytes)
-                    return wav_bytes
+            client = _get_http_client()
+            resp = await client.post(
+                f"{SARVAM_BASE_URL}/text-to-speech",
+                headers=self._headers(json_content=True),
+                json={
+                    "text": text_slice,
+                    "target_language_code": tts_lang,
+                    "model": "bulbul:v4-flash",
+                    "speaker": "ishita_enhi_companion",
+                    "pace": 1.0,
+                    "speech_sample_rate": 22050,
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            audios = data.get("audios") or []
+            if audios:
+                wav_bytes = base64.b64decode(audios[0])
+                save_cached_tts_audio(text_slice, tts_lang, wav_bytes)
+                return wav_bytes
         except Exception:
             return None
         return None

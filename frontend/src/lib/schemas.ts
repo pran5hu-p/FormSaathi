@@ -106,6 +106,21 @@ export const SignatureStatusResponseSchema = z.object({
   has_signature: z.boolean(),
 });
 
+export const UserPublicSchema = z.object({
+  id: z.string().min(1),
+  email: z.string().min(1),
+  full_name: z.string().default(""),
+  preferred_language: z.string().default("hinglish"),
+  has_signature: z.boolean().default(false),
+});
+
+export const AuthResponseSchema = z.object({
+  user: UserPublicSchema,
+  access_token: z.string().min(1),
+  token_type: z.string().default("bearer"),
+});
+
+export type UserPublic = z.infer<typeof UserPublicSchema>;
 export type FieldSource = z.infer<typeof FieldSourceSchema>;
 export type FormField = z.infer<typeof FormFieldSchema>;
 export type CanonicalForm = z.infer<typeof CanonicalFormSchema>;
@@ -113,5 +128,4 @@ export type ExtractFormResponse = z.infer<typeof ExtractFormResponseSchema>;
 export type VoiceFillResponse = z.infer<typeof VoiceFillResponseSchema>;
 export type VaultEntry = z.infer<typeof VaultEntrySchema>;
 
-export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") ?? "http://localhost:8000";
+export { API_BASE_URL } from "./api";

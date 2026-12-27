@@ -3,7 +3,8 @@
 import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { Eraser, Loader2 } from "lucide-react";
-import { API_BASE_URL, SignatureStatusResponseSchema } from "@/lib/schemas";
+import { apiFetch } from "@/lib/api";
+import { SignatureStatusResponseSchema } from "@/lib/schemas";
 
 interface SignaturePadViewProps {
   hasSignature: boolean;
@@ -20,6 +21,7 @@ export function SignaturePadView({
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [version, setVersion] = useState(0);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
   function getPoint(e: React.PointerEvent<HTMLCanvasElement>) {
     const canvas = canvasRef.current;
@@ -76,7 +78,7 @@ export function SignaturePadView({
     setStatusMsg(null);
     try {
       const dataUrl = canvas.toDataURL("image/png");
-      const res = await fetch(`${API_BASE_URL}/api/vault/signature`, {
+      const res = await apiFetch("/api/vault/signature", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ data_url: dataUrl }),
@@ -98,6 +100,29 @@ export function SignaturePadView({
   useEffect(() => {
     setVersion((v) => v + 1);
   }, [hasSignature]);
+
+  useEffect(() => {
+    if (!hasSignature) {
+      setPreviewUrl(null);
+      return;
+    }
+    let revoked = false;
+    let objectUrl: string | null = null;
+    void apiFetch(`/api/vault/signature?v=${version}`, { cache: "no-store" })
+      .then((res) => (res.ok ? res.blob() : null))
+      .then((blob) => {
+        if (revoked || !blob) return;
+        objectUrl = URL.createObjectURL(blob);
+        setPreviewUrl(objectUrl);
+      })
+      .catch(() => {
+        if (!revoked) setPreviewUrl(null);
+      });
+    return () => {
+      revoked = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [hasSignature, version]);
 
   return (
     <section className="mx-auto max-w-xl">
@@ -159,11 +184,13 @@ export function SignaturePadView({
           </p>
           <div className="mt-3 flex items-center justify-center rounded-xl bg-[#FAFAFA] p-4 shadow-[0_12px_32px_rgba(0,0,0,0.4)]">
             {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={`${API_BASE_URL}/api/vault/signature?v=${version}`}
-              alt="Saved user signature"
-              className="max-h-20 w-auto object-contain"
-            />
+            {previewUrl && (
+              <img
+                src={previewUrl}
+                alt="Saved user signature"
+                className="max-h-20 w-auto object-contain"
+              />
+            )}
           </div>
         </div>
       )}

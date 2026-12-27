@@ -10,3 +10,10 @@ reportlab
 Pillow
 langgraph
 langgraph-checkpoint-sqlite
+langgraph-checkpoint-postgres
+psycopg[binary,pool]
+sqlalchemy[asyncio]
+aiosqlite
+asyncpg
+pwdlib[argon2]
+PyJWT

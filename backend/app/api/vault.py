@@ -1,10 +1,17 @@
+"""User-scoped Profile Vault & Signature routes (all protected by JWT/cookie auth)."""
+
+from __future__ import annotations
+
 import base64
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.services.auth import get_current_user
+from app.services.db import User
 from app.services.store import (
+    delete_signature_png,
     delete_vault_entry,
     get_preferred_language,
     get_signature_png,
@@ -55,64 +62,60 @@ class SignatureStatusResponse(BaseModel):
 
 
 @router.get("", response_model=VaultListResponse)
-async def get_vault() -> VaultListResponse:
+async def get_vault(current_user: User = Depends(get_current_user)) -> VaultListResponse:
     """List saved Profile Vault entries, preferred language, and signature status."""
-    raw = list_vault_entries()
+    raw = await list_vault_entries(current_user.id)
     return VaultListResponse(
         entries=[VaultEntry(**item) for item in raw],
-        has_signature=signature_exists(),
-        preferred_language=get_preferred_language(),
+        has_signature=await signature_exists(current_user.id),
+        preferred_language=await get_preferred_language(current_user.id),
     )
 
 
 @router.put("", response_model=VaultListResponse)
-async def put_vault(payload: VaultUpsertRequest) -> VaultListResponse:
+async def put_vault(
+    payload: VaultUpsertRequest,
+    current_user: User = Depends(get_current_user),
+) -> VaultListResponse:
     """Upsert reusable Profile Vault entries and optionally update preferred language."""
     if payload.preferred_language is not None:
-        set_preferred_language(payload.preferred_language)
+        await set_preferred_language(current_user.id, payload.preferred_language)
     updated = (
-        upsert_vault_entries([entry.model_dump() for entry in payload.entries])
+        await upsert_vault_entries(
+            current_user.id, [entry.model_dump() for entry in payload.entries]
+        )
         if payload.entries
-        else list_vault_entries()
+        else await list_vault_entries(current_user.id)
     )
     return VaultListResponse(
         entries=[VaultEntry(**item) for item in updated],
-        has_signature=signature_exists(),
-        preferred_language=get_preferred_language(),
+        has_signature=await signature_exists(current_user.id),
+        preferred_language=await get_preferred_language(current_user.id),
     )
 
 
 @router.delete("/{key}", response_model=VaultListResponse)
-async def remove_vault_entry(key: str) -> VaultListResponse:
-    """Delete a single entry from the Profile Vault."""
-    deleted = delete_vault_entry(key)
+async def remove_vault_entry(
+    key: str,
+    current_user: User = Depends(get_current_user),
+) -> VaultListResponse:
+    """Delete a single entry from the logged-in user's Profile Vault."""
+    deleted = await delete_vault_entry(current_user.id, key)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Vault entry '{key}' not found.")
     return VaultListResponse(
-        entries=[VaultEntry(**item) for item in list_vault_entries()],
-        has_signature=signature_exists(),
-        preferred_language=get_preferred_language(),
+        entries=[VaultEntry(**item) for item in await list_vault_entries(current_user.id)],
+        has_signature=await signature_exists(current_user.id),
+        preferred_language=await get_preferred_language(current_user.id),
     )
 
 
 @router.post("/signature", response_model=SignatureStatusResponse)
-async def upload_signature(payload: SignatureUploadRequest) -> SignatureStatusResponse:
-    """Save the user's drawn canvas signature as a transparent PNG.
-
-    Args:
-        payload: `SignatureUploadRequest` containing a base64 PNG `data_url`.
-
-    What it does:
-        Strips the optional `data:image/...;base64,` prefix, decodes the raw bytes,
-        validates the PNG magic header, and saves to `backend/data/signature.png`.
-
-    Returns:
-        `SignatureStatusResponse(has_signature=True)`.
-
-    Edge cases covered:
-        - Accepts both full data URLs and raw base64 strings.
-        - Returns `400` for invalid base64 or non-PNG payloads (checks `\\x89PNG` header).
-    """
+async def upload_signature(
+    payload: SignatureUploadRequest,
+    current_user: User = Depends(get_current_user),
+) -> SignatureStatusResponse:
+    """Save the user's drawn canvas signature into `users.signature_png`."""
     raw_url = payload.data_url.strip()
     if "," in raw_url and raw_url.startswith("data:image/"):
         _, b64 = raw_url.split(",", 1)
@@ -126,14 +129,23 @@ async def upload_signature(payload: SignatureUploadRequest) -> SignatureStatusRe
     if not png_bytes.startswith(b"\x89PNG"):
         raise HTTPException(status_code=400, detail="Signature must be a PNG image.")
 
-    save_signature_png(png_bytes)
+    await save_signature_png(current_user.id, png_bytes)
     return SignatureStatusResponse(has_signature=True)
 
 
 @router.get("/signature")
-async def get_signature() -> Response:
-    """Fetch the user's saved transparent PNG signature."""
-    png = get_signature_png()
+async def get_signature(current_user: User = Depends(get_current_user)) -> Response:
+    """Fetch the logged-in user's transparent PNG signature from the database."""
+    png = await get_signature_png(current_user.id)
     if png is None:
         raise HTTPException(status_code=404, detail="No signature saved yet.")
     return Response(content=png, media_type="image/png")
+
+
+@router.delete("/signature", response_model=SignatureStatusResponse)
+async def remove_signature(
+    current_user: User = Depends(get_current_user),
+) -> SignatureStatusResponse:
+    """Delete the logged-in user's saved signature from the database."""
+    await delete_signature_png(current_user.id)
+    return SignatureStatusResponse(has_signature=False)

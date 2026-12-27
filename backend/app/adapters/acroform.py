@@ -19,7 +19,6 @@ from app.schemas.form import (
     FieldType,
     FormField,
 )
-from app.services.store import get_signature_png
 
 _RADIO_FLAG = 1 << 15  # PDF spec bit 16 (1-indexed)
 _PUSHBUTTON_FLAG = 1 << 16  # PDF spec bit 17
@@ -324,6 +323,7 @@ class AcroFormAdapter(FormAdapter):
         self,
         file_bytes: bytes,
         schema: CanonicalFormSchema,
+        signature_bytes: bytes | None = None,
     ) -> bytes:
         """Populate an AcroForm PDF with HITL-approved values from CanonicalFormSchema.
 
@@ -423,19 +423,18 @@ class AcroFormAdapter(FormAdapter):
                     auto_regenerate=False,
                 )
 
-        # Stamp saved signature above "Student Signature" / "Sign" text if available
-        sig_bytes: bytes | None = None
+        # Stamp the logged-in user's signature above "Student Signature" / "Sign" text
+        sig_bytes: bytes | None = signature_bytes
         sig_bbox: BoundingBox | None = None
         for f in schema.fields:
             if f.type == FieldType.SIGNATURE and isinstance(f.value, str) and f.value.startswith("data:image/"):
                 try:
-                    sig_bytes = base64.b64decode(f.value.split(",", 1)[1])
+                    if sig_bytes is None:
+                        sig_bytes = base64.b64decode(f.value.split(",", 1)[1])
                     sig_bbox = f.bbox
                     break
                 except Exception:
-                    sig_bytes = None
-        if sig_bytes is None:
-            sig_bytes = get_signature_png()
+                    continue
 
         if sig_bytes and len(writer.pages) > 0:
             sig_page_num = sig_bbox.page if sig_bbox else len(writer.pages)
