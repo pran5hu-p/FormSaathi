@@ -21,7 +21,7 @@ import re
 from typing import Any, Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from app.schemas.form import (
     BoundingBox,
@@ -89,6 +89,14 @@ class ExtractedFieldUpdate(BaseModel):
     value: str | bool
     confidence: float = Field(default=0.85, ge=0.0, le=1.0)
     source_snippet: str | None = None
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def _coerce_numeric_value(cls, v: Any) -> Any:
+        # Preserve booleans for checkboxes; coerce int/float (e.g. 21) to str ("21")
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return str(v)
+        return v
 
 
 class RambleExtractionResult(BaseModel):
@@ -534,6 +542,16 @@ class SarvamService:
         if len(audio_bytes) < 500:
             raise ValueError("Recording was too short or empty. Please speak for at least 1 second.")
 
+        try:
+            from pathlib import Path
+            ext = Path(filename).suffix or ".webm"
+            dbg_path = Path(__file__).resolve().parents[2] / "tmp" / f"last_voice{ext}"
+            dbg_path.parent.mkdir(parents=True, exist_ok=True)
+            dbg_path.write_bytes(audio_bytes)
+            print(f"[VOICE DEBUG] saved {dbg_path} ({len(audio_bytes)} bytes)", flush=True)
+        except Exception:
+            pass
+
         content_type = "audio/webm"
         lower = filename.lower()
         if lower.endswith(".wav"):
@@ -571,6 +589,12 @@ class SarvamService:
         data = resp.json()
         transcript = str(data.get("transcript") or "").strip()
         lang_code = str(data.get("language_code") or "en-IN")
+        print(
+            f"[VOICE DEBUG] STT bytes={len(audio_bytes)} file={filename} "
+            f"lang={lang_code} prob={data.get('language_probability')} "
+            f"transcript={transcript!r}",
+            flush=True,
+        )
         return transcript, lang_code
 
     async def _chat_json(

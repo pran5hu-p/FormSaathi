@@ -70,6 +70,7 @@ export function ReviewPanel({
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const maxRecordTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [saveToVaultMap, setSaveToVaultMap] = useState<Record<string, boolean>>({});
   const [savingVaultId, setSavingVaultId] = useState<string | null>(null);
@@ -155,30 +156,66 @@ export function ReviewPanel({
     }
   }
 
+  function stopRecording() {
+    if (maxRecordTimerRef.current) {
+      clearTimeout(maxRecordTimerRef.current);
+      maxRecordTimerRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    }
+    setIsRecording(false);
+  }
+
   async function handleToggleRecording() {
     if (isRecording) {
-      mediaRecorderRef.current?.stop();
-      setIsRecording(false);
+      stopRecording();
       return;
     }
+
     setVoiceError(null);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
+      const preferredMime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : MediaRecorder.isTypeSupported("audio/webm")
+        ? "audio/webm"
+        : MediaRecorder.isTypeSupported("audio/mp4")
+        ? "audio/mp4"
+        : undefined;
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+
       audioChunksRef.current = [];
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) audioChunksRef.current.push(e.data);
       };
       recorder.onstop = () => {
         stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(audioChunksRef.current, { type: "audio/webm" });
+        const actualMime = recorder.mimeType || preferredMime || "audio/webm";
+        const ext = actualMime.includes("mp4")
+          ? "m4a"
+          : actualMime.includes("ogg")
+          ? "ogg"
+          : "webm";
+        const blob = new Blob(audioChunksRef.current, { type: actualMime });
+        if (blob.size < 500) {
+          setVoiceError("Recording was too short. Please speak for at least 1 second.");
+          return;
+        }
         const fd = new FormData();
-        fd.append("audio", blob, "ramble.webm");
+        fd.append("audio", blob, `ramble.${ext}`);
         void submitVoicePayload(fd);
       };
+
       mediaRecorderRef.current = recorder;
-      recorder.start();
+      recorder.start(250);
       setIsRecording(true);
+      // Auto-stop at 28s to stay safely under Sarvam REST STT's 30s limit
+      maxRecordTimerRef.current = setTimeout(() => {
+        stopRecording();
+      }, 28000);
     } catch {
       setVoiceError("Mic access blocked — type in the box below instead.");
     }

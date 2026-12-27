@@ -384,6 +384,16 @@ async def voice_fill_form(
     updated_schema: CanonicalFormSchema = result_state["schema"]
     final_lang = updated_schema.spoken_language or lang_code or "en-IN"
     agent_reply = result_state.get("agent_reply") or "Updated your form fields."
+    voice_updates = [
+        (f.label, f.value, f.confidence)
+        for f in updated_schema.fields
+        if f.source == FieldSource.VOICE
+    ]
+    print(
+        f"[VOICE DEBUG] INPUT={spoken_text!r} LANG={final_lang} "
+        f"UPDATES={voice_updates} REPLY={agent_reply!r}",
+        flush=True,
+    )
 
     if include_audio:
         tts_bytes = await sarvam.synthesize_speech(agent_reply, language_code=final_lang)
