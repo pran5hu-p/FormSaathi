@@ -1,3 +1,4 @@
+import asyncio
 import base64
 from io import BytesIO
 from pathlib import Path
@@ -183,20 +184,29 @@ class ScannedPDFAdapter(FormAdapter):
         if sarvam.mock_mode:
             fields = _sample_scanned_fields()
         else:
+            page_images: list[tuple[int, bytes]] = []
             doc = pdfium.PdfDocument(file_bytes)
             try:
                 for page_idx in range(len(doc)):
                     pdf_page = doc[page_idx]
-                    bitmap = pdf_page.render(scale=2.0)
+                    bitmap = pdf_page.render(scale=1.5)
                     pil_image = bitmap.to_pil()
                     buf = BytesIO()
                     pil_image.save(buf, format="PNG")
                     pdf_page.close()
-                    detected_fields.extend(
-                        await sarvam.parse_form_image(buf.getvalue(), page=page_idx + 1)
-                    )
+                    page_images.append((page_idx + 1, buf.getvalue()))
             finally:
                 doc.close()
+
+            # Parse all pages in parallel instead of sequentially
+            page_results = await asyncio.gather(
+                *(
+                    sarvam.parse_form_image(img_bytes, page=page_num)
+                    for page_num, img_bytes in page_images
+                )
+            )
+            for page_fields in page_results:
+                detected_fields.extend(page_fields)
             fields = detected_fields
         return CanonicalFormSchema(
             form_id=form_id or str(uuid4()),

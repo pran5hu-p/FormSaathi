@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from io import BytesIO
+import logging
 import mimetypes
 from pathlib import Path
 from uuid import uuid4
@@ -34,6 +35,7 @@ from app.services.store import (
     upsert_vault_entries,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/forms", tags=["forms"])
 
 ALLOWED_PDF_EXTS = {".pdf"}
@@ -265,6 +267,7 @@ async def extract_form(
         )
         schema: CanonicalFormSchema = graph_state["schema"]
     except Exception as exc:
+        logger.exception("extract_form failed for %s: %s", filename, exc)
         raise HTTPException(status_code=422, detail=f"Failed to parse form: {exc}") from exc
 
     await save_form_record(

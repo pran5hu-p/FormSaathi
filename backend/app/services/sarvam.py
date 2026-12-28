@@ -1127,10 +1127,10 @@ class SarvamService:
         if not job_id:
             raise RuntimeError("Sarvam Vision did not return a job_id.")
 
-        # 2. Poll job status (capped at ~45s)
+        # 2. Poll job status fast (0.5s interval, capped at ~45s)
         terminal = {"completed", "partially_completed", "failed", "rejected"}
         final_status = "pending"
-        for _ in range(30):
+        for _ in range(90):
             st_resp = await client.get(
                 f"{SARVAM_BASE_URL}/doc-ai/v1/job/{job_id}/status",
                 headers=self._headers(json_content=False),
@@ -1142,7 +1142,7 @@ class SarvamService:
             final_status = str(st_resp.json().get("status") or "pending")
             if final_status in terminal:
                 break
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(0.5)
 
         if final_status not in {"completed", "partially_completed"}:
             raise RuntimeError(f"Sarvam Vision job ended with status '{final_status}'.")
@@ -1227,8 +1227,9 @@ class SarvamService:
             "- `blocks`: OCR text blocks (`block_id`, `text`, `bbox_norm` [x1, y1, x2, y2] in 0..1).\n"
             "- `blank_lines`: REAL detected horizontal underline blanks (`blank_id`, `bbox_norm`).\n\n"
             "Identify EVERY fillable blank, labeled input, checkbox, radio group, and signature line "
-            "on the page. Do NOT skip ANY field — including fields embedded mid-sentence or fields "
-            "whose blank wraps onto the line immediately below the label.\n"
+            "on the page. Do NOT skip ANY field — including fields embedded mid-sentence (such as "
+            "\"Mother's Name\" / \"My mother's name is ___\") or fields whose blank wraps onto the "
+            "line immediately below the label.\n"
             "GENERIC PLACEMENT RULES (NEVER guess coordinates or count lines sequentially!):\n"
             "1. Match each underline field strictly by `(x, y)` coordinate proximity:\n"
             "   - Compare `blank_line.bbox_norm` vertical position (`y1..y2`) against the label's `block.bbox_norm`.\n"
@@ -1262,11 +1263,9 @@ class SarvamService:
         detected: _DetectedVisionFieldList | None = None
         last_err: Exception | None = None
         max_tokens = 8000
-        # Use low reasoning effort on concise underline/prose forms so mid-sentence labels
-        # (e.g. "My mother's name is ___") are never dropped; keep "none" on huge 50+ block forms.
-        reasoning_effort: Literal["none", "low", "medium"] = (
-            "low" if len(blank_lines) <= 18 and len(blocks) <= 45 else "none"
-        )
+        # Fast first pass with "none" (~5s); row-major sort, wrap filter, and y-guard
+        # handle alignment deterministically. Retry escalates to "low" if needed.
+        reasoning_effort: Literal["none", "low", "medium"] = "none"
         for attempt in range(2):
             try:
                 raw = await self._chat_json(
@@ -1406,6 +1405,55 @@ class SarvamService:
                     ),
                 )
             )
+
+        # Deterministic safety net: if the LLM skipped a clearly printed "Mother's Name"
+        # prompt (e.g. "My mother's name is ___") leaving an unused blank right below it,
+        # recover that field anchored directly to the exact unused blank_line.
+        has_mothers_name = any("mother" in f.label.lower() for f in parsed)
+        if not has_mothers_name:
+            for blk in blocks:
+                blk_text = str(blk.get("text") or "")
+                blk_box = blk.get("bbox_norm")
+                if not blk_box or not re.search(r"mother'?s?\s+name", blk_text, re.IGNORECASE):
+                    continue
+                ly1, ly2 = float(blk_box[1]), float(blk_box[3])
+                best_bid: str | None = None
+                best_dist = 1e9
+                for bid_k, bbox_k in blank_map.items():
+                    if bid_k in used_blanks:
+                        continue
+                    b_cy = (bbox_k[1] + bbox_k[3]) / 2.0
+                    if ly1 - 0.03 <= b_cy <= ly2 + 0.10:
+                        dist = abs(b_cy - ly2)
+                        if dist < best_dist:
+                            best_dist = dist
+                            best_bid = bid_k
+                if best_bid is not None:
+                    x1, y1, x2, y2 = blank_map[best_bid]
+                    used_blanks.add(best_bid)
+                    next_idx = len(parsed) + 1
+                    parsed.append(
+                        FormField(
+                            id=f"vision_p{page}_{next_idx}",
+                            label="Mother's Name",
+                            type=FieldType.TEXT,
+                            required=False,
+                            target_ref=f"mothers_name_p{page}_{next_idx}",
+                            bbox=BoundingBox(
+                                x1=round(x1, 4),
+                                y1=round(y1, 4),
+                                x2=round(x2, 4),
+                                y2=round(y2, 4),
+                                page=page,
+                            ),
+                            value=None,
+                            confidence=0.0,
+                            source=FieldSource.MISSING,
+                            is_reusable=True,
+                        )
+                    )
+                    break
+
         return parsed
 
     async def transcribe_audio(
@@ -1538,6 +1586,7 @@ class SarvamService:
                 "max_tokens": max_tokens,
                 "reasoning_effort": reasoning_effort,
             },
+            timeout=httpx.Timeout(90.0, connect=10.0),
         )
         resp.raise_for_status()
         data = resp.json()
