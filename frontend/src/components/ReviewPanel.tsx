@@ -19,15 +19,18 @@ import {
 import { apiFetch } from "@/lib/api";
 import {
   ExplainFieldResponseSchema,
+  SignatureListResponseSchema,
   VoiceFillResponseSchema,
   type CanonicalForm,
   type FieldSource,
   type FormField,
+  type SignatureMeta,
 } from "@/lib/schemas";
 
 interface ReviewPanelProps {
   form: CanonicalForm | null;
   hasSignature: boolean;
+  signatureVersion?: number;
   hoveredFieldId: string | null;
   focusedFieldId: string | null;
   onHoverField: (fieldId: string | null) => void;
@@ -56,6 +59,7 @@ function isFieldFilled(field: FormField): boolean {
 export function ReviewPanel({
   form,
   hasSignature,
+  signatureVersion = 0,
   hoveredFieldId,
   focusedFieldId,
   onHoverField,
@@ -90,30 +94,87 @@ export function ReviewPanel({
   const [agentReply, setAgentReply] = useState<string | null>(null);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [isMuted, setIsMuted] = useState(false);
-  const [sigPreviewUrl, setSigPreviewUrl] = useState<string | null>(null);
+  const [savedSignatures, setSavedSignatures] = useState<SignatureMeta[]>([]);
+  const [sigDataUrls, setSigDataUrls] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    if (!hasSignature) {
-      setSigPreviewUrl(null);
+    let cancelled = false;
+    void apiFetch("/api/vault/signatures", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(async (json) => {
+        if (cancelled || !json) return;
+        const parsed = SignatureListResponseSchema.safeParse(json);
+        if (!parsed.success) return;
+        const sigs = parsed.data.signatures;
+        setSavedSignatures(sigs);
+
+        // Preload data URLs so the dropdown immediately reflects Vault/AI-selected signatures
+        const entries = await Promise.all(
+          sigs.map(async (sig) => {
+            try {
+              const r = await apiFetch(`/api/vault/signatures/${sig.id}`, {
+                cache: "no-store",
+              });
+              if (!r.ok) return null;
+              const blob = await r.blob();
+              const dataUrl = await new Promise<string | null>((resolve) => {
+                const reader = new FileReader();
+                reader.onloadend = () =>
+                  resolve(typeof reader.result === "string" ? reader.result : null);
+                reader.onerror = () => resolve(null);
+                reader.readAsDataURL(blob);
+              });
+              return dataUrl ? ([sig.id, dataUrl] as const) : null;
+            } catch {
+              return null;
+            }
+          })
+        );
+        if (cancelled) return;
+        const nextUrls: Record<string, string> = {};
+        for (const entry of entries) {
+          if (entry) nextUrls[entry[0]] = entry[1];
+        }
+        setSigDataUrls(nextUrls);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [hasSignature, signatureVersion]);
+
+  async function fetchSignatureDataUrl(sigId: string): Promise<string | null> {
+    if (sigDataUrls[sigId]) return sigDataUrls[sigId];
+    try {
+      const res = await apiFetch(`/api/vault/signatures/${sigId}`, { cache: "no-store" });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      const dataUrl = await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onloadend = () =>
+          resolve(typeof reader.result === "string" ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(blob);
+      });
+      if (dataUrl) {
+        setSigDataUrls((prev) => ({ ...prev, [sigId]: dataUrl }));
+      }
+      return dataUrl;
+    } catch {
+      return null;
+    }
+  }
+
+  async function handleSelectSignatureForField(fieldId: string, sigId: string) {
+    if (!sigId) {
+      onUpdateField(fieldId, null);
       return;
     }
-    let revoked = false;
-    let objectUrl: string | null = null;
-    void apiFetch("/api/vault/signature", { cache: "no-store" })
-      .then((res) => (res.ok ? res.blob() : null))
-      .then((blob) => {
-        if (revoked || !blob) return;
-        objectUrl = URL.createObjectURL(blob);
-        setSigPreviewUrl(objectUrl);
-      })
-      .catch(() => {
-        if (!revoked) setSigPreviewUrl(null);
-      });
-    return () => {
-      revoked = true;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [hasSignature]);
+    const dataUrl = await fetchSignatureDataUrl(sigId);
+    if (dataUrl) {
+      onUpdateField(fieldId, dataUrl);
+    }
+  }
 
   useEffect(() => {
     if (!focusedFieldId) return;
@@ -422,6 +483,7 @@ export function ReviewPanel({
               }}
               onMouseEnter={() => onHoverField(field.id)}
               onMouseLeave={() => onHoverField(null)}
+              onClick={() => onFocusField(field.id)}
               className={`border-b border-white/[0.06] py-3.5 transition-colors ${
                 isActive ? "bg-white/[0.03] -mx-3 px-3 rounded-lg border-b-transparent" : "hover:bg-white/[0.02] -mx-3 px-3 rounded-lg"
               }`}
@@ -491,28 +553,53 @@ export function ReviewPanel({
                       })}
                     </div>
                   ) : field.type === "signature" ? (
-                    hasSignature ||
-                    (typeof field.value === "string" && field.value.startsWith("data:image/")) ? (
-                      <div className="flex items-center gap-2.5">
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        {(sigPreviewUrl || (typeof field.value === "string" && field.value.startsWith("data:image/"))) && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {typeof field.value === "string" &&
+                        field.value.startsWith("data:image/") && (
+                          /* eslint-disable-next-line @next/next/no-img-element */
                           <img
-                            src={
-                              sigPreviewUrl ??
-                              (typeof field.value === "string" ? field.value : "")
-                            }
-                            alt="Saved signature"
+                            src={field.value}
+                            alt="Selected signature"
                             className="h-6 rounded bg-white/95 px-2 py-0.5 object-contain"
                           />
                         )}
-                        <span className="text-[11px] text-[#5E626A]">Ready to stamp</span>
-                      </div>
-                    ) : (
-                      <span className="inline-flex items-center gap-1.5 text-[12px] italic text-[#5E626A]">
-                        <PenTool className="h-3 w-3" />
-                        Draw in Signature tab
-                      </span>
-                    )
+                      {savedSignatures.length > 0 ? (
+                        <select
+                          aria-label={`Select signature for ${field.label}`}
+                          value={
+                            Object.entries(sigDataUrls).find(
+                              ([, url]) => url === field.value
+                            )?.[0] ?? ""
+                          }
+                          onChange={(e) =>
+                            void handleSelectSignatureForField(field.id, e.target.value)
+                          }
+                          className="rounded-full border border-white/[0.1] bg-white/[0.04] px-2.5 py-0.5 text-[11px] text-[#F4F4F5] focus:border-white/[0.24] focus:outline-none"
+                        >
+                          <option value="" className="bg-[#141417] text-[#F4F4F5]">
+                            {typeof field.value === "string" &&
+                            field.value.startsWith("data:image/")
+                              ? "Switch signature..."
+                              : "Leave blank"}
+                          </option>
+                          {savedSignatures.map((sig) => (
+                            <option
+                              key={sig.id}
+                              value={sig.id}
+                              className="bg-[#141417] text-[#F4F4F5]"
+                            >
+                              {sig.label}
+                              {sig.is_default ? " (default)" : ""}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 text-[12px] italic text-[#5E626A]">
+                          <PenTool className="h-3 w-3" />
+                          Add in Signature tab
+                        </span>
+                      )}
+                    </div>
                   ) : (
                     <input
                       ref={(el) => {

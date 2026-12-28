@@ -14,6 +14,10 @@ interface DocumentViewerProps {
   focusedFieldId: string | null;
   onHoverField: (fieldId: string | null) => void;
   onSelectField: (fieldId: string) => void;
+  onMoveFieldBbox: (
+    fieldId: string,
+    bbox: { x1: number; y1: number; x2: number; y2: number; page: number }
+  ) => void;
   isUploading: boolean;
   isDragging: boolean;
   onDragStateChange: (dragging: boolean) => void;
@@ -69,6 +73,7 @@ export function DocumentViewer({
   focusedFieldId,
   onHoverField,
   onSelectField,
+  onMoveFieldBbox,
   isUploading,
   isDragging,
   onDragStateChange,
@@ -76,7 +81,76 @@ export function DocumentViewer({
   onOpenPicker,
 }: DocumentViewerProps) {
   const boxRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{
+    fieldId: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origBox: { x1: number; y1: number; x2: number; y2: number; page: number };
+    moved: boolean;
+  } | null>(null);
+  const [draggingFieldId, setDraggingFieldId] = useState<string | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+
+  function handleBoxPointerDown(
+    e: React.PointerEvent<HTMLButtonElement>,
+    fieldId: string,
+    bbox: { x1: number; y1: number; x2: number; y2: number; page: number }
+  ) {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      fieldId,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origBox: bbox,
+      moved: false,
+    };
+    setDraggingFieldId(fieldId);
+    onSelectField(fieldId);
+  }
+
+  function handleBoxPointerMove(e: React.PointerEvent<HTMLButtonElement>) {
+    const drag = dragRef.current;
+    const sheet = sheetRef.current;
+    if (!drag || !sheet || drag.pointerId !== e.pointerId) return;
+
+    const dxPx = e.clientX - drag.startX;
+    const dyPx = e.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(dxPx, dyPx) < 2) return;
+    drag.moved = true;
+
+    const rect = sheet.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const dx = dxPx / rect.width;
+    const dy = dyPx / rect.height;
+    const w = drag.origBox.x2 - drag.origBox.x1;
+    const h = drag.origBox.y2 - drag.origBox.y1;
+
+    const x1 = Math.max(0, Math.min(1 - w, drag.origBox.x1 + dx));
+    const y1 = Math.max(0, Math.min(1 - h, drag.origBox.y1 + dy));
+    onMoveFieldBbox(drag.fieldId, {
+      x1: Number(x1.toFixed(4)),
+      y1: Number(y1.toFixed(4)),
+      x2: Number((x1 + w).toFixed(4)),
+      y2: Number((y1 + h).toFixed(4)),
+      page: drag.origBox.page,
+    });
+  }
+
+  function handleBoxPointerUp(e: React.PointerEvent<HTMLButtonElement>) {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    dragRef.current = null;
+    setDraggingFieldId(null);
+  }
 
   useEffect(() => {
     if (!form) {
@@ -104,13 +178,13 @@ export function DocumentViewer({
   }, [form?.form_id, activePage]);
 
   useEffect(() => {
-    const targetId = hoveredFieldId ?? focusedFieldId;
-    if (!targetId) return;
-    const el = boxRefs.current[targetId];
+    // Scroll only on explicit click/focus (never hijack scrolling on hover)
+    if (!focusedFieldId) return;
+    const el = boxRefs.current[focusedFieldId];
     if (el) {
       el.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
-  }, [hoveredFieldId, focusedFieldId]);
+  }, [focusedFieldId]);
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
@@ -216,7 +290,10 @@ export function DocumentViewer({
 
           {/* Floating Sheet */}
           <div className="flex-1 overflow-auto px-7 pt-3 pb-8">
-            <div className="relative mx-auto w-full max-w-[760px] overflow-hidden rounded-xl bg-[#FAFAFA] shadow-[0_28px_80px_rgba(0,0,0,0.6),0_0_0_1px_rgba(255,255,255,0.06)]">
+            <div
+              ref={sheetRef}
+              className="relative mx-auto w-full max-w-[760px] overflow-hidden rounded-xl bg-[#FAFAFA] shadow-[0_28px_80px_rgba(0,0,0,0.6),0_0_0_1px_rgba(255,255,255,0.06)]"
+            >
               {/* eslint-disable-next-line @next/next/no-img-element */}
               {previewUrl && (
                 <img
@@ -248,23 +325,30 @@ export function DocumentViewer({
                     type="button"
                     onMouseEnter={() => onHoverField(field.id)}
                     onMouseLeave={() => onHoverField(null)}
-                    onClick={() => onSelectField(field.id)}
+                    onPointerDown={(e) => handleBoxPointerDown(e, field.id, field.bbox!)}
+                    onPointerMove={handleBoxPointerMove}
+                    onPointerUp={handleBoxPointerUp}
+                    onPointerCancel={handleBoxPointerUp}
                     style={{ left, top, width, height }}
                     animate={
-                      isHighlighted
+                      draggingFieldId === field.id
+                        ? { scale: 1, opacity: 1 }
+                        : isHighlighted
                         ? { scale: [1, 1.02, 1], opacity: 1 }
                         : { scale: 1, opacity: 0.88 }
                     }
                     transition={
-                      isHighlighted
+                      draggingFieldId === field.id
+                        ? { duration: 0 }
+                        : isHighlighted
                         ? { duration: 1.4, repeat: Infinity, ease: "easeInOut" }
                         : { duration: 0.16 }
                     }
-                    className={`absolute rounded-[5px] border transition-all focus:outline-none ${
+                    className={`absolute touch-none cursor-grab active:cursor-grabbing rounded-[5px] border transition-colors focus:outline-none ${
                       style.border
-                    } ${isHighlighted ? style.activeBg : style.bg}`}
-                    title={field.label}
-                    aria-label={`Highlight ${field.label}`}
+                    } ${isHighlighted || draggingFieldId === field.id ? style.activeBg : style.bg}`}
+                    title={`${field.label} (drag to reposition)`}
+                    aria-label={`Highlight or drag ${field.label}`}
                   >
                     {isHighlighted && (
                       <span

@@ -24,7 +24,13 @@ from app.schemas.form import (
     FormField,
 )
 from app.services.sarvam import get_sarvam_service
-from app.services.store import get_signature_png, get_vault_map
+from app.services.store import (
+    get_signature_png,
+    get_user_signature_png,
+    get_vault_map,
+    list_user_signatures,
+    upsert_vault_entries,
+)
 
 ALLOWED_MSGPACK_MODULES = [
     ("app.schemas.form", "BoundingBox"),
@@ -144,22 +150,43 @@ async def voice_extract_node(state: FormWorkflowState) -> dict:
 
     sarvam = get_sarvam_service()
     vault = await get_vault_map(state["user_id"])
+    user_sigs = await list_user_signatures(state["user_id"])
+    sig_hints = [{"id": s["id"], "label": s["label"]} for s in user_sigs]
     result = await sarvam.extract_fields_from_text(
         transcript=transcript,
         schema=schema,
         vault_data=vault,
         detected_language=state.get("detected_language") or None,
+        available_signatures=sig_hints,
     )
+
+    if result.save_to_vault:
+        await upsert_vault_entries(
+            state["user_id"],
+            [item.model_dump() for item in result.save_to_vault],
+        )
 
     updates_by_id = {u.field_id: u for u in result.updates}
     new_fields: list[FormField] = []
     for field in schema.fields:
         upd = updates_by_id.get(field.id)
         if upd is not None:
+            resolved_val: str | bool = upd.value
+            if (
+                field.type == FieldType.SIGNATURE
+                and isinstance(upd.value, str)
+                and upd.value.startswith("SIGNATURE_ID:")
+            ):
+                sig_id = upd.value.split(":", 1)[1].strip()
+                found = await get_user_signature_png(state["user_id"], signature_id=sig_id)
+                if found is None:
+                    new_fields.append(field)
+                    continue
+                resolved_val = f"data:image/png;base64,{base64.b64encode(found[1]).decode('ascii')}"
             new_fields.append(
                 field.model_copy(
                     update={
-                        "value": upd.value,
+                        "value": resolved_val,
                         "confidence": upd.confidence,
                         "source": FieldSource.VOICE,
                         "source_snippet": upd.source_snippet,

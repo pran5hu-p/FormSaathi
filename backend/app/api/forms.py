@@ -497,7 +497,13 @@ async def approve_and_fill_form(
             await upsert_vault_entries(current_user.id, entries_to_save)
 
     sig_bytes = await get_signature_png(current_user.id)
-    if sig_bytes:
+    has_explicit_sig = any(
+        f.type == FieldType.SIGNATURE
+        and isinstance(f.value, str)
+        and f.value.startswith("data:image/")
+        for f in schema.fields
+    )
+    if sig_bytes and not has_explicit_sig:
         sig_data_url = f"data:image/png;base64,{base64.b64encode(sig_bytes).decode('ascii')}"
         patched_fields = [
             field.model_copy(

@@ -106,6 +106,19 @@ export const SignatureStatusResponseSchema = z.object({
   has_signature: z.boolean(),
 });
 
+export const SignatureMetaSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  is_default: z.boolean(),
+  created_at: z.string(),
+});
+
+export const SignatureListResponseSchema = z.object({
+  signatures: z.array(SignatureMetaSchema),
+});
+
+export type SignatureMeta = z.infer<typeof SignatureMetaSchema>;
+
 export const UserPublicSchema = z.object({
   id: z.string().min(1),
   email: z.string().min(1),

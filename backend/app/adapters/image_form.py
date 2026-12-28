@@ -175,8 +175,10 @@ class ImageFormAdapter(FormAdapter):
         """
         _ = Image.open(BytesIO(file_bytes)).size  # validate image bytes
         sarvam = get_sarvam_service()
-        detected_fields = await sarvam.parse_form_image(file_bytes, page=1)
-        fields = detected_fields if detected_fields else _sample_vision_fields()
+        if sarvam.mock_mode:
+            fields = _sample_vision_fields()
+        else:
+            fields = await sarvam.parse_form_image(file_bytes, page=1)
         return CanonicalFormSchema(
             form_id=form_id or str(uuid4()),
             title=_humanize_title(filename),
@@ -219,6 +221,10 @@ class ImageFormAdapter(FormAdapter):
         draw = ImageDraw.Draw(overlay)
         width, height = base.size
 
+        # One uniform, crisp base font size across the whole page (never giant in tall boxes)
+        base_font_size = max(11, min(18, int(height * 0.0135)))
+        base_font = _load_font(base_font_size)
+
         for field in schema.fields:
             if field.value is None or field.value == "":
                 continue
@@ -252,10 +258,22 @@ class ImageFormAdapter(FormAdapter):
                     overlay.alpha_composite(sig, (paste_x, paste_y))
             else:
                 text = str(field.value)
-                font_size = max(12, min(32, int(box_h * 0.62)))
-                font = _load_font(font_size)
-                pad_x = max(4, int(box_w * 0.02))
-                text_y = y1 + max(0, (box_h - font_size) // 2)
+                font_size = base_font_size
+                font = base_font
+                pad_x = max(3, int(width * 0.004))
+                max_text_w = max(20, box_w - pad_x * 2)
+                # Shrink gently only if text overflows the blank width
+                while font_size > 10:
+                    text_w = draw.textbbox((0, 0), text, font=font)[2]
+                    if text_w <= max_text_w:
+                        break
+                    font_size -= 1
+                    font = _load_font(font_size)
+                # Center vertically when box matches label height; otherwise rest neatly above underline
+                if box_h <= font_size * 1.9:
+                    text_y = y1 + max(0, (box_h - font_size) // 2) - 1
+                else:
+                    text_y = max(y1, y2 - font_size - 4)
                 draw.text((x1 + pad_x, text_y), text, fill=(17, 24, 39, 255), font=font)
 
         merged = Image.alpha_composite(base, overlay)

@@ -42,6 +42,7 @@ export function AppShell() {
   const [activeTab, setActiveTab] = useState<NavTab>("forms");
   const [backendStatus, setBackendStatus] = useState<BackendStatus>("checking");
   const [hasSignature, setHasSignature] = useState(false);
+  const [signatureVersion, setSignatureVersion] = useState(0);
 
   const [form, setForm] = useState<CanonicalForm | null>(null);
   const [activePage, setActivePage] = useState(1);
@@ -199,6 +200,21 @@ export function AppShell() {
             confidence: isEmpty ? 0 : 1,
           };
         }),
+      };
+    });
+  }
+
+  function handleMoveFieldBbox(
+    fieldId: string,
+    bbox: { x1: number; y1: number; x2: number; y2: number; page: number }
+  ) {
+    setForm((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        fields: prev.fields.map((field) =>
+          field.id === fieldId ? { ...field, bbox } : field
+        ),
       };
     });
   }
@@ -425,6 +441,7 @@ export function AppShell() {
               focusedFieldId={focusedFieldId}
               onHoverField={setHoveredFieldId}
               onSelectField={(id) => setFocusedFieldId(id)}
+              onMoveFieldBbox={handleMoveFieldBbox}
               isUploading={isUploading}
               isDragging={isDragging}
               onDragStateChange={setIsDragging}
@@ -437,6 +454,7 @@ export function AppShell() {
               key={user.id}
               form={form}
               hasSignature={hasSignature}
+              signatureVersion={signatureVersion}
               hoveredFieldId={hoveredFieldId}
               focusedFieldId={focusedFieldId}
               onHoverField={setHoveredFieldId}
@@ -495,7 +513,10 @@ export function AppShell() {
               <SignaturePadView
                 key={user.id}
                 hasSignature={hasSignature}
-                onSignatureSaved={() => setHasSignature(true)}
+                onSignatureSaved={(hasAny) => {
+                  setHasSignature(hasAny);
+                  setSignatureVersion((v) => v + 1);
+                }}
               />
             </motion.div>
           ) : null}

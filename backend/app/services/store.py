@@ -27,6 +27,7 @@ from app.services.db import (
     ExplanationCache,
     FormRecord,
     User,
+    UserSignature,
     VaultEntry,
     async_session_factory,
 )
@@ -305,7 +306,200 @@ async def set_preferred_language(user_id: str, language_code: str) -> str:
     return cleaned
 
 
-# --- Signature (stored in users.signature_png BLOB/BYTEA) ---
+# --- Multi-Signature (stored in `signatures` table, scoped by user_id) ---
+
+
+async def _migrate_legacy_user_signature(session: Any, user_id: str) -> None:
+    """Promote a legacy `users.signature_png` into `signatures` once if none exist."""
+    existing = (
+        await session.execute(
+            select(UserSignature.id).where(UserSignature.user_id == user_id).limit(1)
+        )
+    ).first()
+    if existing is not None:
+        return
+    user = (
+        await session.execute(select(User).where(User.id == user_id))
+    ).scalar_one_or_none()
+    if user is not None and user.signature_png:
+        session.add(
+            UserSignature(
+                user_id=user_id,
+                label="My Signature",
+                image_png=bytes(user.signature_png),
+                is_default=True,
+            )
+        )
+        await session.commit()
+
+
+async def list_user_signatures(user_id: str) -> list[dict[str, Any]]:
+    """Return metadata for all signatures owned by `user_id` (default first)."""
+    async with async_session_factory() as session:
+        await _migrate_legacy_user_signature(session, user_id)
+        rows = (
+            await session.execute(
+                select(UserSignature)
+                .where(UserSignature.user_id == user_id)
+                .order_by(UserSignature.is_default.desc(), UserSignature.created_at.desc())
+            )
+        ).scalars().all()
+    return [
+        {
+            "id": r.id,
+            "label": r.label,
+            "is_default": r.is_default,
+            "created_at": r.created_at.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+async def get_user_signature_png(
+    user_id: str,
+    signature_id: str | None = None,
+) -> tuple[str, bytes] | None:
+    """Return `(sig_id, png_bytes)` for a specific owned signature or the user's default."""
+    async with async_session_factory() as session:
+        await _migrate_legacy_user_signature(session, user_id)
+        if signature_id:
+            row = (
+                await session.execute(
+                    select(UserSignature).where(
+                        UserSignature.id == signature_id,
+                        UserSignature.user_id == user_id,
+                    )
+                )
+            ).scalar_one_or_none()
+        else:
+            row = (
+                await session.execute(
+                    select(UserSignature)
+                    .where(UserSignature.user_id == user_id)
+                    .order_by(UserSignature.is_default.desc(), UserSignature.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+    if row is None or not row.image_png:
+        return None
+    return row.id, bytes(row.image_png)
+
+
+async def save_user_signature(
+    user_id: str,
+    label: str,
+    png_bytes: bytes,
+    is_default: bool = False,
+) -> dict[str, Any]:
+    """Create a new named signature for `user_id` (first saved automatically becomes default)."""
+    clean_label = label.strip() or "My Signature"
+    async with async_session_factory() as session:
+        await _migrate_legacy_user_signature(session, user_id)
+        has_any = (
+            await session.execute(
+                select(UserSignature.id).where(UserSignature.user_id == user_id).limit(1)
+            )
+        ).first() is not None
+        make_default = is_default or not has_any
+
+        if make_default:
+            existing_rows = (
+                await session.execute(
+                    select(UserSignature).where(UserSignature.user_id == user_id)
+                )
+            ).scalars().all()
+            for row in existing_rows:
+                row.is_default = False
+
+        sig = UserSignature(
+            user_id=user_id,
+            label=clean_label,
+            image_png=png_bytes,
+            is_default=make_default,
+        )
+        session.add(sig)
+
+        if make_default:
+            user = (
+                await session.execute(select(User).where(User.id == user_id))
+            ).scalar_one_or_none()
+            if user is not None:
+                user.signature_png = png_bytes
+
+        await session.commit()
+        await session.refresh(sig)
+    return {
+        "id": sig.id,
+        "label": sig.label,
+        "is_default": sig.is_default,
+        "created_at": sig.created_at.isoformat(),
+    }
+
+
+async def set_default_signature(user_id: str, signature_id: str) -> bool:
+    """Mark `signature_id` as the default signature for `user_id`."""
+    async with async_session_factory() as session:
+        await _migrate_legacy_user_signature(session, user_id)
+        rows = (
+            await session.execute(
+                select(UserSignature).where(UserSignature.user_id == user_id)
+            )
+        ).scalars().all()
+        target = next((r for r in rows if r.id == signature_id), None)
+        if target is None:
+            return False
+        for r in rows:
+            r.is_default = r.id == signature_id
+        user = (
+            await session.execute(select(User).where(User.id == user_id))
+        ).scalar_one_or_none()
+        if user is not None:
+            user.signature_png = bytes(target.image_png)
+        await session.commit()
+    return True
+
+
+async def delete_user_signature(user_id: str, signature_id: str) -> bool:
+    """Delete one owned signature and promote the next most recent if it was default."""
+    async with async_session_factory() as session:
+        await _migrate_legacy_user_signature(session, user_id)
+        target = (
+            await session.execute(
+                select(UserSignature).where(
+                    UserSignature.id == signature_id,
+                    UserSignature.user_id == user_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if target is None:
+            return False
+        was_default = target.is_default
+        await session.delete(target)
+        await session.flush()
+
+        user = (
+            await session.execute(select(User).where(User.id == user_id))
+        ).scalar_one_or_none()
+        if was_default:
+            replacement = (
+                await session.execute(
+                    select(UserSignature)
+                    .where(UserSignature.user_id == user_id)
+                    .order_by(UserSignature.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if replacement is not None:
+                replacement.is_default = True
+                if user is not None:
+                    user.signature_png = bytes(replacement.image_png)
+            elif user is not None:
+                user.signature_png = None
+        await session.commit()
+    return True
+
+
+# Backward-compatible single-signature wrappers
 
 
 async def signature_exists(user_id: str) -> bool:
@@ -313,31 +507,21 @@ async def signature_exists(user_id: str) -> bool:
 
 
 async def save_signature_png(user_id: str, png_bytes: bytes) -> None:
-    async with async_session_factory() as session:
-        user = (
-            await session.execute(select(User).where(User.id == user_id))
-        ).scalar_one_or_none()
-        if user is not None:
-            user.signature_png = png_bytes
-            await session.commit()
+    await save_user_signature(user_id, label="My Signature", png_bytes=png_bytes, is_default=True)
 
 
 async def get_signature_png(user_id: str) -> bytes | None:
-    async with async_session_factory() as session:
-        user = (
-            await session.execute(select(User).where(User.id == user_id))
-        ).scalar_one_or_none()
-    if user is None or not user.signature_png:
-        return None
-    return bytes(user.signature_png)
+    found = await get_user_signature_png(user_id)
+    return found[1] if found else None
 
 
 async def delete_signature_png(user_id: str) -> bool:
     async with async_session_factory() as session:
+        await session.execute(delete(UserSignature).where(UserSignature.user_id == user_id))
         user = (
             await session.execute(select(User).where(User.id == user_id))
         ).scalar_one_or_none()
-        if user is None or not user.signature_png:
+        if user is None:
             return False
         user.signature_png = None
         await session.commit()

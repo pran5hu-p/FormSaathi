@@ -180,7 +180,9 @@ class ScannedPDFAdapter(FormAdapter):
         sarvam = get_sarvam_service()
         detected_fields: list[FormField] = []
 
-        if not sarvam.mock_mode:
+        if sarvam.mock_mode:
+            fields = _sample_scanned_fields()
+        else:
             doc = pdfium.PdfDocument(file_bytes)
             try:
                 for page_idx in range(len(doc)):
@@ -195,8 +197,7 @@ class ScannedPDFAdapter(FormAdapter):
                     )
             finally:
                 doc.close()
-
-        fields = detected_fields if detected_fields else _sample_scanned_fields()
+            fields = detected_fields
         return CanonicalFormSchema(
             form_id=form_id or str(uuid4()),
             title=_humanize_title(filename),
@@ -299,11 +300,15 @@ class ScannedPDFAdapter(FormAdapter):
                             )
                     else:
                         text = str(field.value)
-                        font_size = max(8.0, min(14.0, box_h * 0.62))
+                        # Uniform crisp form font size; shrink only if text overflows width
+                        font_size = 9.5
+                        max_w = max(20.0, box_w - 6.0)
+                        while font_size > 7.0 and c.stringWidth(text, "Helvetica", font_size) > max_w:
+                            font_size -= 0.5
                         c.setFillColorRGB(0.07, 0.09, 0.15)
                         c.setFont("Helvetica", font_size)
-                        baseline_y = y_bottom + (box_h - font_size) * 0.5 + 1.5
-                        c.drawString(x1 + 4, baseline_y, text)
+                        baseline_y = y_bottom + 2.5
+                        c.drawString(x1 + 3, baseline_y, text)
 
                 c.save()
                 overlay_buf.seek(0)
