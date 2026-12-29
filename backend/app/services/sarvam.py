@@ -1438,11 +1438,30 @@ class SarvamService:
                 # Option groups (checkbox/radio) do not have a single text-input box on the right
                 raw_box = None
             elif placement == "right_of_label" and lbl_box:
-                # Strictly to the RIGHT of colon label, aligned cleanly to the label's vertical span
-                _lx1, ly1, lx2, ly2 = lbl_box
-                rx1 = min(0.84, lx2 + 0.012)
-                rx2 = min(0.96, rx1 + 0.22)
-                raw_box = [rx1, ly1, rx2, ly2]
+                # Before inventing a blind box to the right of `lx2` (which can overlap the
+                # next label when OCR includes the underline inside the block), check for an
+                # unused real blank underline/box on the same row to the right of `lx1`.
+                lx1, ly1, lx2, ly2 = lbl_box
+                lbl_cy = (ly1 + ly2) / 2.0
+                same_row_id: str | None = None
+                best_dx = 1e9
+                for bid_k, bbox_k in blank_map.items():
+                    if bid_k in used_blanks:
+                        continue
+                    b_cy = (bbox_k[1] + bbox_k[3]) / 2.0
+                    if abs(b_cy - lbl_cy) <= 0.035 and lx1 <= bbox_k[0] <= lx1 + 0.35:
+                        dx = bbox_k[0] - lx1
+                        if dx < best_dx:
+                            best_dx = dx
+                            same_row_id = bid_k
+                if same_row_id is not None:
+                    raw_box = blank_map[same_row_id]
+                    used_blanks.add(same_row_id)
+                else:
+                    # Strictly to the RIGHT of colon label, aligned cleanly to the label's vertical span
+                    rx1 = min(0.84, lx2 + 0.012)
+                    rx2 = min(0.96, rx1 + 0.22)
+                    raw_box = [rx1, ly1, rx2, ly2]
             elif placement == "left_of_label" and lbl_box:
                 lx1, ly1, _lx2, ly2 = lbl_box
                 rx2 = max(0.08, lx1 - 0.012)
