@@ -1425,12 +1425,42 @@ class SarvamService:
             elif placement == "option_group" and lbl_box:
                 # Option groups (checkbox/radio) do not have a single text-input box on the right
                 raw_box = None
-            elif placement == "right_of_label" and lbl_box:
-                # Strictly to the RIGHT of colon label, aligned cleanly to the label's vertical span
-                _lx1, ly1, lx2, ly2 = lbl_box
-                rx1 = min(0.84, lx2 + 0.012)
-                rx2 = min(0.96, rx1 + 0.22)
-                raw_box = [rx1, ly1, rx2, ly2]
+            elif lbl_box and placement in ("right_of_label", "blank_line", ""):
+                # Before inventing a synthetic right_of_label box, snap to an unused REAL
+                # detected box/underline on the same row (right of label) or directly below it.
+                lx1, ly1, lx2, ly2 = lbl_box
+                matched_unused: str | None = None
+                best_score = 1e9
+                for bid_k, bbox_k in blank_map.items():
+                    if bid_k in used_blanks:
+                        continue
+                    bx1, by1, bx2, by2 = bbox_k
+                    b_cy = (by1 + by2) / 2.0
+                    # Case 1: box/underline directly BELOW the label (stacked boxed forms)
+                    if -0.01 <= (by1 - ly2) <= 0.055 and bx1 <= lx2 + 0.15 and bx2 >= lx1 - 0.05:
+                        score = abs(by1 - ly2)
+                        if score < best_score:
+                            best_score = score
+                            matched_unused = bid_k
+                    # Case 2: box/underline on the SAME row to the RIGHT (e.g. "Date: ______")
+                    elif (ly1 - 0.03) <= b_cy <= (ly2 + 0.03) and bx1 >= lx1:
+                        score = abs(bx1 - lx2) + 0.02
+                        if score < best_score:
+                            best_score = score
+                            matched_unused = bid_k
+                if matched_unused is not None:
+                    raw_box = blank_map[matched_unused]
+                    used_blanks.add(matched_unused)
+                elif placement == "right_of_label":
+                    rx1 = min(0.84, lx2 + 0.012)
+                    rx2 = min(0.96, rx1 + 0.22)
+                    raw_box = [rx1, ly1, rx2, ly2]
+                elif item.bbox and len(item.bbox) == 4:
+                    raw_box = item.bbox
+                else:
+                    rx1 = min(0.84, lx2 + 0.012)
+                    rx2 = min(0.96, rx1 + 0.22)
+                    raw_box = [rx1, ly1, rx2, ly2]
             elif placement == "left_of_label" and lbl_box:
                 lx1, ly1, _lx2, ly2 = lbl_box
                 rx2 = max(0.08, lx1 - 0.012)
