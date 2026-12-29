@@ -417,11 +417,12 @@ export function ReviewPanel({
           <div className="mt-8 border-t border-white/[0.06] pt-5 text-[12px] text-[#5E626A]">
             <p className="text-[#8E9299]">Quick test</p>
             <p className="mt-1 leading-relaxed">
-              Select{" "}
-              <code className="rounded bg-white/[0.05] px-1.5 py-0.5 font-mono text-[11px] text-[#F4F4F5]/80">
-                backend/tmp/sample_hostel_leave.pdf
-              </code>{" "}
-              to preview extraction, bounding boxes, and PDF download.
+              Click the{" "}
+              <span className="font-medium text-emerald-300/90">Try Sample Form</span>{" "}
+              button on the left (or{" "}
+              <span className="font-medium text-[#F4F4F5]/90">Try Sample</span> in the top
+              bar) to quick test FormSathi with our preloaded sample form — preview extraction,
+              bounding boxes, voice filling, and download.
             </p>
           </div>
         </div>
