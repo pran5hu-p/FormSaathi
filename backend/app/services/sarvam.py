@@ -1322,6 +1322,10 @@ class SarvamService:
             "and `placement`: \"option_group\".\n"
             "4. For short colon/header labels with NO underline anywhere nearby: "
             "set `blank_id`: null, `block_id` to that specific line's block, and `placement`: \"right_of_label\".\n"
+            "5. If TWO `Name:` labels appear side-by-side beneath signature sections "
+            "(left column under applicant/candidate signature, right column under parent/guardian signature), "
+            "ALWAYS return BOTH as separate fields: label the LEFT one \"Candidate Name\" and "
+            "the RIGHT one \"Guardian Name\", both with `placement`: \"right_of_label\".\n"
             "Do NOT invent fields not on the page. Do NOT include headings, instructions, or legal text.\n"
             "For `type`, use only: text, date, number, checkbox, radio, signature.\n"
             "Return ONLY valid JSON:\n"
@@ -1506,8 +1510,8 @@ class SarvamService:
                 if hits_other_label:
                     continue
 
-            # Deduplicate identical labels emitted twice on the same row
-            # (e.g. "Date:" matched to real underline + a stray synthetic right_of_label box).
+            # Deduplicate identical labels emitted twice on the same row and column
+            # (never collide a left-column label with a right-column label like Name: | Name:).
             norm_lbl = re.sub(r"[^a-z0-9]+", "", item.label.lower())
             if norm_lbl and bbox is not None:
                 cur_cy = (bbox.y1 + bbox.y2) / 2.0
@@ -1515,6 +1519,7 @@ class SarvamService:
                 if any(
                     existing.bbox is not None
                     and abs(((existing.bbox.y1 + existing.bbox.y2) / 2.0) - cur_cy) < y_tol
+                    and abs(existing.bbox.x1 - bbox.x1) < 0.25
                     and (
                         re.sub(r"[^a-z0-9]+", "", existing.label.lower()) == norm_lbl
                         or (used_synthetic and existing.type == field_type == FieldType.DATE)
@@ -1603,6 +1608,55 @@ class SarvamService:
                         )
                     )
                     break
+
+        # Deterministic safety net for side-by-side "Name:" labels under signature lines
+        # (LEFT = Candidate Name, RIGHT = Guardian Name) when the LLM drops either one.
+        for blk in blocks:
+            blk_text = str(blk.get("text") or "").strip()
+            blk_box = blk.get("bbox_norm")
+            if not blk_box or not re.match(r"^name\s*:?\s*$", blk_text, re.IGNORECASE):
+                continue
+            lx1, ly1, lx2, ly2 = (float(v) for v in blk_box)
+            if ly1 < 0.60:
+                continue
+            is_left = lx1 < 0.45
+            target_label = "Candidate Name (Applicant)" if is_left else "Guardian Name (Parent)"
+            target_ref_prefix = "candidate_name_sig" if is_left else "guardian_name_sig"
+            b_cy = (ly1 + ly2) / 2.0
+            already_present = any(
+                f.bbox is not None
+                and abs(((f.bbox.y1 + f.bbox.y2) / 2.0) - b_cy) < 0.04
+                and ((f.bbox.x1 < 0.45) == is_left)
+                and "name" in f.label.lower()
+                for f in parsed
+            )
+            if already_present:
+                continue
+            rx1 = min(0.88, lx2 + 0.012)
+            rx2 = min(0.46 if is_left else 0.94, rx1 + 0.22)
+            if rx2 <= rx1 + 0.03:
+                rx2 = min(0.95, rx1 + 0.16)
+            next_idx = len(parsed) + 1
+            parsed.append(
+                FormField(
+                    id=f"vision_p{page}_{next_idx}",
+                    label=target_label,
+                    type=FieldType.TEXT,
+                    required=False,
+                    target_ref=f"{target_ref_prefix}_p{page}_{next_idx}",
+                    bbox=BoundingBox(
+                        x1=round(rx1, 4),
+                        y1=round(ly1, 4),
+                        x2=round(rx2, 4),
+                        y2=round(ly2, 4),
+                        page=page,
+                    ),
+                    value=None,
+                    confidence=0.0,
+                    source=FieldSource.MISSING,
+                    is_reusable=True,
+                )
+            )
 
         return parsed
 
