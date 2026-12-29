@@ -1489,6 +1489,19 @@ class SarvamService:
                 except (TypeError, ValueError):
                     bbox = None
 
+            # Deduplicate identical labels emitted twice on the same row
+            # (e.g. "Date:" matched to real underline + a stray synthetic right_of_label box).
+            norm_lbl = re.sub(r"[^a-z0-9]+", "", item.label.lower())
+            if norm_lbl and bbox is not None:
+                cur_cy = (bbox.y1 + bbox.y2) / 2.0
+                if any(
+                    re.sub(r"[^a-z0-9]+", "", existing.label.lower()) == norm_lbl
+                    and existing.bbox is not None
+                    and abs(((existing.bbox.y1 + existing.bbox.y2) / 2.0) - cur_cy) < 0.05
+                    for existing in parsed
+                ):
+                    continue
+
             slug = re.sub(r"[^a-z0-9]+", "_", item.label.lower()).strip("_") or f"field_{idx}"
             target_ref = f"{slug}_p{page}_{idx}"
             parsed.append(
