@@ -1658,6 +1658,55 @@ class SarvamService:
                 )
             )
 
+        # Deterministic safety net for "Date & Place:" / standalone "Date:" near the bottom
+        # when the LLM skips it.
+        for blk in blocks:
+            blk_text = str(blk.get("text") or "").strip()
+            blk_box = blk.get("bbox_norm")
+            if not blk_box:
+                continue
+            is_date_place = bool(re.match(r"^date\s*(?:&|and|/)\s*place\s*:?\s*$", blk_text, re.IGNORECASE))
+            is_plain_date = bool(re.match(r"^date\s*:?\s*$", blk_text, re.IGNORECASE))
+            if not (is_date_place or is_plain_date):
+                continue
+            lx1, ly1, lx2, ly2 = (float(v) for v in blk_box)
+            if ly1 < 0.60:
+                continue
+            b_cy = (ly1 + ly2) / 2.0
+            already_present = any(
+                f.bbox is not None
+                and abs(((f.bbox.y1 + f.bbox.y2) / 2.0) - b_cy) < 0.04
+                and "date" in f.label.lower()
+                for f in parsed
+            )
+            if already_present:
+                continue
+            rx1 = min(0.88, lx2 + 0.012)
+            rx2 = min(0.46 if lx1 < 0.45 else 0.94, rx1 + 0.24)
+            if rx2 <= rx1 + 0.03:
+                rx2 = min(0.95, rx1 + 0.18)
+            next_idx = len(parsed) + 1
+            parsed.append(
+                FormField(
+                    id=f"vision_p{page}_{next_idx}",
+                    label="Date & Place" if is_date_place else "Date",
+                    type=FieldType.TEXT if is_date_place else FieldType.DATE,
+                    required=False,
+                    target_ref=f"{'date_place' if is_date_place else 'date'}_p{page}_{next_idx}",
+                    bbox=BoundingBox(
+                        x1=round(rx1, 4),
+                        y1=round(ly1, 4),
+                        x2=round(rx2, 4),
+                        y2=round(ly2, 4),
+                        page=page,
+                    ),
+                    value=None,
+                    confidence=0.0,
+                    source=FieldSource.MISSING,
+                    is_reusable=False,
+                )
+            )
+
         return parsed
 
     async def transcribe_audio(
