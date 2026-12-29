@@ -182,6 +182,26 @@ export function AppShell() {
     }
   }
 
+  async function handleLoadSampleForm() {
+    setErrorMessage(null);
+    setIsUploading(true);
+    setActiveTab("forms");
+    try {
+      const res = await fetch("/sample_form.png");
+      if (!res.ok) {
+        throw new Error("Could not load the sample form image.");
+      }
+      const blob = await res.blob();
+      const file = new File([blob], "sample_form.png", {
+        type: blob.type || "image/png",
+      });
+      await handleFileUpload(file);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Failed to load sample form.");
+      setIsUploading(false);
+    }
+  }
+
   function handleUpdateField(fieldId: string, value: string | boolean | null) {
     setForm((prev) => {
       if (!prev) return prev;
@@ -415,6 +435,17 @@ export function AppShell() {
               type="button"
               whileTap={{ scale: 0.98 }}
               disabled={isUploading}
+              onClick={() => void handleLoadSampleForm()}
+              className="hidden md:flex items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-400/[0.08] px-3 py-1.5 text-[12px] font-medium text-emerald-200 transition-colors hover:bg-emerald-400/[0.15] disabled:opacity-50"
+            >
+              <Sparkles className="h-3.5 w-3.5 stroke-[1.7]" />
+              <span>Try Sample</span>
+            </motion.button>
+
+            <motion.button
+              type="button"
+              whileTap={{ scale: 0.98 }}
+              disabled={isUploading}
               onClick={() => fileInputRef.current?.click()}
               className="flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.06] px-3.5 py-1.5 text-[12px] font-medium text-[#F4F4F5] backdrop-blur-md transition-colors hover:bg-white/[0.12] disabled:opacity-50"
             >
@@ -447,6 +478,7 @@ export function AppShell() {
               onDragStateChange={setIsDragging}
               onFileDrop={(file) => void handleFileUpload(file)}
               onOpenPicker={() => fileInputRef.current?.click()}
+              onLoadSample={() => void handleLoadSampleForm()}
             />
           </div>
           <div className="lg:col-span-5 flex flex-col lg:h-[calc(100vh-3.5rem)]">

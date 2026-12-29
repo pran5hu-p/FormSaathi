@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
-import { ChevronLeft, ChevronRight, FileText, Loader2, Upload } from "lucide-react";
+import { ChevronLeft, ChevronRight, FileText, Loader2, Sparkles, Upload } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { type CanonicalForm, type FieldSource } from "@/lib/schemas";
 
@@ -23,6 +23,7 @@ interface DocumentViewerProps {
   onDragStateChange: (dragging: boolean) => void;
   onFileDrop: (file: File) => void;
   onOpenPicker: () => void;
+  onLoadSample: () => void;
 }
 
 const BBOX_STYLES: Record<
@@ -79,6 +80,7 @@ export function DocumentViewer({
   onDragStateChange,
   onFileDrop,
   onOpenPicker,
+  onLoadSample,
 }: DocumentViewerProps) {
   const boxRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const sheetRef = useRef<HTMLDivElement | null>(null);
@@ -228,10 +230,17 @@ export function DocumentViewer({
           </p>
         </div>
       ) : !form ? (
-        <button
-          type="button"
+        <div
           onClick={onOpenPicker}
-          className="group flex flex-1 min-h-[520px] w-full flex-col items-center justify-center p-10 text-center transition-colors hover:bg-white/[0.015]"
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onOpenPicker();
+            }
+          }}
+          className="group flex flex-1 min-h-[520px] w-full cursor-pointer flex-col items-center justify-center p-10 text-center transition-colors hover:bg-white/[0.015]"
         >
           <div className="flex h-11 w-11 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.03] transition-transform duration-200 group-hover:scale-105 group-hover:border-white/[0.14]">
             <Upload className="h-4 w-4 text-[#8E9299] stroke-[1.6] group-hover:text-[#F4F4F5]" />
@@ -242,11 +251,36 @@ export function DocumentViewer({
           <p className="mt-1.5 max-w-xs text-[12px] leading-relaxed text-[#5E626A]">
             Interactive AcroForms, scanned PDFs, and JPG/PNG images.
           </p>
-          <span className="mt-6 inline-flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.05] px-4 py-1.5 text-[12px] font-medium text-[#F4F4F5] backdrop-blur-md transition-colors group-hover:bg-white/[0.1]">
-            <FileText className="h-3.5 w-3.5 stroke-[1.6]" />
-            Browse files
-          </span>
-        </button>
+
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onLoadSample();
+              }}
+              className="inline-flex items-center gap-1.5 rounded-full bg-[#F4F4F5] px-4 py-1.5 text-[12px] font-medium text-[#0E0E10] shadow-[0_0_20px_rgba(244,244,245,0.12)] transition-all hover:bg-white active:scale-[0.98]"
+            >
+              <Sparkles className="h-3.5 w-3.5 stroke-[1.8]" />
+              Try Sample Form
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenPicker();
+              }}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.05] px-4 py-1.5 text-[12px] font-medium text-[#F4F4F5] backdrop-blur-md transition-colors hover:bg-white/[0.1]"
+            >
+              <FileText className="h-3.5 w-3.5 stroke-[1.6]" />
+              Browse files
+            </button>
+          </div>
+
+          <p className="mt-4 text-[11px] text-[#8E9299]">
+            No form handy? Click <span className="text-emerald-300/90 font-medium">Try Sample Form</span> to test instantly.
+          </p>
+        </div>
       ) : (
         <div className="flex flex-1 flex-col">
           {/* Quiet floating meta strip */}
