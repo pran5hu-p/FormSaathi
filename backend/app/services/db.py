@@ -103,7 +103,9 @@ class UserSignature(Base):
 
 
 _engine_kwargs: dict = {"pool_pre_ping": True}
-if not is_postgres_url(DATABASE_URL):
+if is_postgres_url(DATABASE_URL):
+    _engine_kwargs["pool_recycle"] = 240
+else:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 if DB_CONNECT_ARGS:

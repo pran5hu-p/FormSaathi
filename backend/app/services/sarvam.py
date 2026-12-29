@@ -1335,11 +1335,11 @@ class SarvamService:
 
         detected: _DetectedVisionFieldList | None = None
         last_err: Exception | None = None
-        max_tokens = 8000
+        max_tokens = 16000
         # Fast first pass with "none" (~5s); row-major sort, wrap filter, and y-guard
-        # handle alignment deterministically. Retry escalates to "low" if needed.
+        # handle alignment deterministically. Retry escalates max_tokens / reasoning if needed.
         reasoning_effort: Literal["none", "low", "medium"] = "none"
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 raw = await self._chat_json(
                     sys_prompt,
@@ -1374,6 +1374,7 @@ class SarvamService:
             placement = (item.placement or "").strip().lower()
             lbl_box = block_bboxes.get(item.block_id) if item.block_id else None
             raw_box: list[float] | None = None
+            used_synthetic = False
 
             if field_type == FieldType.SIGNATURE and lbl_box:
                 # If a real drawn signature box sits right beside the label, stamp INSIDE it
@@ -1455,12 +1456,14 @@ class SarvamService:
                     rx1 = min(0.84, lx2 + 0.012)
                     rx2 = min(0.96, rx1 + 0.22)
                     raw_box = [rx1, ly1, rx2, ly2]
+                    used_synthetic = True
                 elif item.bbox and len(item.bbox) == 4:
                     raw_box = item.bbox
                 else:
                     rx1 = min(0.84, lx2 + 0.012)
                     rx2 = min(0.96, rx1 + 0.22)
                     raw_box = [rx1, ly1, rx2, ly2]
+                    used_synthetic = True
             elif placement == "left_of_label" and lbl_box:
                 lx1, ly1, _lx2, ly2 = lbl_box
                 rx2 = max(0.08, lx1 - 0.012)
@@ -1489,15 +1492,33 @@ class SarvamService:
                 except (TypeError, ValueError):
                     bbox = None
 
+            # Skip stray synthetic fallback boxes that land directly over another printed
+            # label block on the same row (e.g. duplicate "Date:" overlapping "Applicant Signature:").
+            if used_synthetic and bbox is not None:
+                cur_cy = (bbox.y1 + bbox.y2) / 2.0
+                hits_other_label = any(
+                    bid_o != item.block_id
+                    and abs(((ob[1] + ob[3]) / 2.0) - cur_cy) < 0.035
+                    and ob[0] < bbox.x2 - 0.01
+                    and ob[2] > bbox.x1 + 0.01
+                    for bid_o, ob in block_bboxes.items()
+                )
+                if hits_other_label:
+                    continue
+
             # Deduplicate identical labels emitted twice on the same row
             # (e.g. "Date:" matched to real underline + a stray synthetic right_of_label box).
             norm_lbl = re.sub(r"[^a-z0-9]+", "", item.label.lower())
             if norm_lbl and bbox is not None:
                 cur_cy = (bbox.y1 + bbox.y2) / 2.0
+                y_tol = 0.10 if field_type == FieldType.SIGNATURE else 0.05
                 if any(
-                    re.sub(r"[^a-z0-9]+", "", existing.label.lower()) == norm_lbl
-                    and existing.bbox is not None
-                    and abs(((existing.bbox.y1 + existing.bbox.y2) / 2.0) - cur_cy) < 0.05
+                    existing.bbox is not None
+                    and abs(((existing.bbox.y1 + existing.bbox.y2) / 2.0) - cur_cy) < y_tol
+                    and (
+                        re.sub(r"[^a-z0-9]+", "", existing.label.lower()) == norm_lbl
+                        or (used_synthetic and existing.type == field_type == FieldType.DATE)
+                    )
                     for existing in parsed
                 ):
                     continue

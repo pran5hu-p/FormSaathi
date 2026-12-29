@@ -277,10 +277,17 @@ async def init_form_workflow() -> Any:
             conninfo=conninfo,
             max_size=10,
             open=False,
+            check=AsyncConnectionPool.check_connection,  # auto-replace dead Neon SSL connections
+            max_idle=120,
+            max_lifetime=300,
             kwargs={
                 "autocommit": True,
                 "prepare_threshold": 0,  # Neon connection pooler compatibility
                 "row_factory": dict_row,
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 3,
             },
         )
         await _pg_pool.open()
