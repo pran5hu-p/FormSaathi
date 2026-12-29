@@ -2,8 +2,8 @@ name: Keep Render Backend Awake
 
 on:
   schedule:
-    # Pings every 10 minutes (Render free tier sleeps after ~15 min of inactivity)
-    - cron: "*/10 * * * *"
+    # Pings every 9 minutes (Render free tier sleeps after ~15 min of inactivity)
+    - cron: "*/9 * * * *"
   workflow_dispatch:
 
 jobs:
@@ -12,7 +12,8 @@ jobs:
     steps:
       - name: Ping backend health endpoint
         run: |
-          curl --fail --silent --show-error --max-time 60 \
+          curl --fail --silent --show-error --max-time 120 \
+            --retry 2 --retry-delay 10 --retry-connrefused \
             https://formsaathi-backend-z40g.onrender.com/api/health
           echo ""
           echo "Keep-alive ping succeeded."
