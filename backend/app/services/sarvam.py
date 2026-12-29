@@ -202,9 +202,82 @@ def _detect_blank_lines(image_bytes: bytes) -> list[dict[str, Any]]:
     # never flips a RIGHT-column blank ahead of a LEFT-column blank on the same row.
     row_band = max(4, int(height * 0.015))
     merged.sort(key=lambda seg: (seg[0] // row_band, seg[1]))
+
+    # Step A: Detect CLOSED white input rectangles (paired top+bottom horizontal borders
+    # joined by dark left+right vertical borders). Consumed top/bottom strokes are excluded
+    # from the underline list below so they never spawn bogus thin strips above a box.
+    def _has_v_edge(x_px: int, y_top: int, y_bot: int) -> bool:
+        if y_bot <= y_top + 4:
+            return False
+        samples = min(20, max(6, (y_bot - y_top) // 4))
+        hits = 0
+        for s in range(samples):
+            sy = y_top + int((y_bot - y_top) * (s + 0.5) / samples)
+            if any(
+                0 <= x_px + dx < width and pixels[x_px + dx, sy] < 180
+                for dx in (-2, -1, 0, 1, 2)
+            ):
+                hits += 1
+        return hits >= int(samples * 0.72)
+
+    def _is_empty_white_interior(x1_px: int, y1_px: int, x2_px: int, y2_px: int) -> bool:
+        ix1, ix2 = x1_px + 4, x2_px - 4
+        iy1, iy2 = y1_px + 4, y2_px - 4
+        if ix2 <= ix1 or iy2 <= iy1:
+            return False
+        step_x = max(1, (ix2 - ix1) // 16)
+        step_y = max(1, (iy2 - iy1) // 8)
+        total = dark = bright = 0
+        for yy in range(iy1, iy2, step_y):
+            for xx in range(ix1, ix2, step_x):
+                v = pixels[xx, yy]
+                total += 1
+                if v < 170:
+                    dark += 1
+                if v >= 235:
+                    bright += 1
+        if total == 0:
+            return False
+        return (dark / total) < 0.08 and (bright / total) > 0.80
+
+    consumed_segs: set[int] = set()
+    closed_boxes: list[list[float]] = []
+    max_box_h = int(height * 0.24)
+    x_tol = max(10, int(width * 0.02))
+    for i, (ty, tx1, tx2) in enumerate(merged):
+        if i in consumed_segs:
+            continue
+        for j in range(i + 1, len(merged)):
+            if j in consumed_segs:
+                continue
+            by, bx1, bx2 = merged[j]
+            bh = by - ty
+            if bh < 14:
+                continue
+            if bh > max_box_h:
+                break
+            if abs(bx1 - tx1) <= x_tol and abs(bx2 - tx2) <= x_tol:
+                lx = max(tx1, bx1)
+                rx = min(tx2, bx2)
+                if rx - lx < max(35, int(width * 0.065)):
+                    continue
+                if _has_v_edge(lx, ty, by) and _has_v_edge(rx, ty, by) and _is_empty_white_interior(lx, ty, rx, by):
+                    consumed_segs.add(i)
+                    consumed_segs.add(j)
+                    pad = 2
+                    nx1 = round(max(0.0, min(1.0, (lx + pad) / width)), 4)
+                    ny1 = round(max(0.0, min(1.0, (ty + pad) / height)), 4)
+                    nx2 = round(max(0.0, min(1.0, (rx - pad) / width)), 4)
+                    ny2 = round(max(0.0, min(1.0, (by - pad) / height)), 4)
+                    if nx2 > nx1 and ny2 > ny1:
+                        closed_boxes.append([nx1, ny1, nx2, ny2])
+                    break
+
     raw_results: list[list[float]] = []
     line_h = 0.025
-    for y_line, x1, x2 in merged:
+    for idx_seg, (y_line, x1, x2) in enumerate(merged):
+        if idx_seg in consumed_segs:
+            continue
         nx1 = round(max(0.0, min(1.0, x1 / width)), 4)
         nx2 = round(max(0.0, min(1.0, x2 / width)), 4)
         ny2 = round(max(0.01, min(0.99, (y_line - 2) / height)), 4)
@@ -229,8 +302,10 @@ def _detect_blank_lines(image_bytes: bytes) -> list[dict[str, Any]]:
         filtered.append(box)
 
     # Filter out decorative full-width section divider lines directly beneath a filled banner
-    # (check if row 8px above is mostly non-white grey/shaded)
-    results: list[dict[str, Any]] = []
+    # (check if row 12px above is mostly non-white grey/shaded)
+    combined: list[tuple[str, list[float]]] = []
+    for cbox in closed_boxes:
+        combined.append(("box", cbox))
     for box in filtered:
         y_top_px = max(0, int(box[1] * height))
         x1_px = int(box[0] * width)
@@ -241,7 +316,13 @@ def _detect_blank_lines(image_bytes: bytes) -> list[dict[str, Any]]:
             above_vals = [pixels[sx, max(0, y_top_px - 12)] for sx in sample_xs]
             if sum(1 for v in above_vals if 180 <= v <= 240) >= 4:
                 continue
-        results.append({"blank_id": f"line_{len(results) + 1}", "bbox_norm": box})
+        combined.append(("line", box))
+
+    # Sort all detected regions (closed boxes + underlines) in clean reading order
+    combined.sort(key=lambda item: (int(item[1][1] / 0.015), item[1][0]))
+    results: list[dict[str, Any]] = []
+    for kind, box in combined:
+        results.append({"blank_id": f"{kind}_{len(results) + 1}", "bbox_norm": box})
     return results
 
 
@@ -1303,13 +1384,30 @@ class SarvamService:
             raw_box: list[float] | None = None
 
             if field_type == FieldType.SIGNATURE and lbl_box:
-                # Strictly ABOVE signature label at natural full signature height
-                lx1, ly1, lx2, _ly2 = lbl_box
-                sig_w = max(0.18, min(0.26, (lx2 - lx1) * 1.15))
-                sy2 = max(0.06, ly1 - 0.008)
-                sy1 = max(0.01, sy2 - 0.062)
-                sx1 = max(0.03, min(0.95 - sig_w, lx1))
-                raw_box = [sx1, sy1, sx1 + sig_w, sy2]
+                # If a real closed white signature box exists beside/below the label, snap into it
+                lx1, ly1, lx2, ly2 = lbl_box
+                matched_sig_id: str | None = None
+                if item.blank_id and item.blank_id.startswith("box_") and item.blank_id in blank_map and item.blank_id not in used_blanks:
+                    matched_sig_id = item.blank_id
+                else:
+                    lbl_cy = (ly1 + ly2) / 2.0
+                    for bid_k, bbox_k in blank_map.items():
+                        if bid_k in used_blanks or not bid_k.startswith("box_"):
+                            continue
+                        b_cy = (bbox_k[1] + bbox_k[3]) / 2.0
+                        if bbox_k[0] >= lx1 and abs(b_cy - lbl_cy) <= 0.045:
+                            matched_sig_id = bid_k
+                            break
+                if matched_sig_id is not None:
+                    raw_box = blank_map[matched_sig_id]
+                    used_blanks.add(matched_sig_id)
+                else:
+                    # Strictly ABOVE signature label at natural full signature height
+                    sig_w = max(0.18, min(0.26, (lx2 - lx1) * 1.15))
+                    sy2 = max(0.06, ly1 - 0.008)
+                    sy1 = max(0.01, sy2 - 0.062)
+                    sx1 = max(0.03, min(0.95 - sig_w, lx1))
+                    raw_box = [sx1, sy1, sx1 + sig_w, sy2]
             elif item.blank_id and item.blank_id in blank_map and item.blank_id not in used_blanks:
                 candidate_id = item.blank_id
                 cand_box = blank_map[candidate_id]
